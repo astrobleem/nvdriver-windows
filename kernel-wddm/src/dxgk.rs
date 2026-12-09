@@ -1761,9 +1761,31 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         );
     }
 
-    // Attempt live DriverStore GSP-RM boot (coherent DMA + FSP CoT + WPR2 + LibOS3 + R620 MCTP).
-    // Pre-GSP GPUs or unstaged environments cleanly fall back to local RmServer mode.
-    if !ctx.gsp_session.is_null() {
+    if ctx.adapter.pci_device_id == nv_win_core::hardware::TESLA_M40_24GB_DEVICE_ID {
+        // Probe only. Do not claim usable Windows display/compute until GM200
+        // initialization, DMA/MMU and channel bring-up are wired to this miniport.
+        use nv_win_core::gpu::pre_gsp::gm200_topology::read_m40;
+        match read_m40(identity, |offset| ctx.bar0_map.read32(offset)) {
+            Ok(top) => klog::record(
+                b"M40Top",
+                u64::from(top.graphics),
+                u64::from(top.copy[0]),
+                u64::from(top.copy[1]),
+                u64::from(top.copy[2]),
+            ),
+            Err(status) => klog::record(b"M40TopErr", u64::from(status.0), 0, 0, 0),
+        }
+        ctx.adapter.stop();
+        unsafe {
+            ctx.bar0_map.unmap();
+            klog::flush_to_file();
+        }
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+
+    // Only supported hardware may enter the GSP boot and retry/reset sequence.
+    // NOT_SUPPORTED from the live boot routine is not a failed boot to recover.
+    if !ctx.gsp_session.is_null() && identity.supports_windows_live_gsp() {
         let mut sbr_restart_pending = false;
         if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2 {
             // Wait up to 6 seconds for FSP GFW/ROM boot to finish (`THERM_FSP_BOOT_COMPLETE == 0xff`).

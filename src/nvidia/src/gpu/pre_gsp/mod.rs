@@ -9,6 +9,7 @@
 pub mod acr;
 pub mod falcon;
 pub mod gr;
+pub mod gm200_topology;
 pub mod mc;
 pub mod pmu;
 pub mod vbios_devinit;

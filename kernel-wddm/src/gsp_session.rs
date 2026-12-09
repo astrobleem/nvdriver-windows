@@ -837,14 +837,14 @@ impl GspRuntimeSession {
         bar2_info: PciResourceBar,
         pci_bus: u32,
     ) -> Result<(), NvStatus> {
+        if !identity.supports_windows_live_gsp() {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         self.release_dma();
 
         // Pre-flight WPR2 guard (`kgspIsWpr2Up_GH100`, `621.01` `0x140955850`): if WPR2 is
         // already locked from an abnormal prior shutdown, FSP will refuse a second CoT.
         let usable_fb_mb = bar0.read32(NV_USABLE_FB_SIZE_IN_MB);
-        if identity.gsp_firmware.is_none() || identity.arch_family != ArchFamily::Blackwell2 {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
         if is_wpr2_up(bar0) {
             klog::record(
                 b"GspWprUp",

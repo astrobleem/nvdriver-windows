@@ -59,6 +59,13 @@ pub struct ProbedIdentity {
     pub gsp_firmware: Option<&'static str>,
 }
 
+impl ProbedIdentity {
+    /// The Windows live GSP implementation currently uses the GB20x boot protocol.
+    pub const fn supports_windows_live_gsp(&self) -> bool {
+        matches!(self.arch_family, ArchFamily::Blackwell2) && self.gsp_firmware.is_some()
+    }
+}
+
 /// Core per-GPU adapter state owned by `kernel-wddm`'s WDDM miniport context.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuAdapter {

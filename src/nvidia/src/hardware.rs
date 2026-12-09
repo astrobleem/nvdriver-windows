@@ -8,6 +8,7 @@ use crate::gpu::chip_arch::ArchFamily;
 
 pub const NVIDIA_PCI_VENDOR_ID: u16 = 0x10de;
 pub const PCI_CLASS_DISPLAY: u8 = 0x03;
+pub const TESLA_M40_24GB_DEVICE_ID: u16 = 0x17fd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -105,8 +106,8 @@ pub const PRODUCTS: &[Product] = &[
         Route::PreGsp,
     ),
     p(
-        0x17fd,
-        "NVIDIA Tesla M40",
+        TESLA_M40_24GB_DEVICE_ID,
+        "NVIDIA Tesla M40 24 GB",
         ArchFamily::Maxwell2,
         Route::PreGsp,
     ),
@@ -631,6 +632,7 @@ mod tests {
         for (dev, expected_family, expected_route) in [
             (0x1380, ArchFamily::Maxwell1, Route::PreGsp),
             (0x17c8, ArchFamily::Maxwell2, Route::PreGsp),
+            (TESLA_M40_24GB_DEVICE_ID, ArchFamily::Maxwell2, Route::PreGsp),
             (0x1b06, ArchFamily::Pascal, Route::PreGsp),
             (0x1db5, ArchFamily::Volta, Route::PreGsp),
             (0x1e04, ArchFamily::Turing, Route::BothGsp),
