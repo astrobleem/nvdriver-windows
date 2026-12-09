@@ -46,6 +46,10 @@ impl MappedBar0 {
         })
     }
 
+    pub const fn mapped_bytes(&self) -> usize {
+        self.size
+    }
+
     pub unsafe fn unmap(&mut self) {
         if !self.base.is_null() && self.size != 0 {
             unsafe { MmUnmapIoSpace(self.base.cast(), self.size) };

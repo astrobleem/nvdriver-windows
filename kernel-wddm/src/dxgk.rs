@@ -1762,18 +1762,43 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
 
     if ctx.adapter.pci_device_id == nv_win_core::hardware::TESLA_M40_24GB_DEVICE_ID {
-        // Probe only. Do not claim usable Windows display/compute until GM200
-        // initialization, DMA/MMU and channel bring-up are wired to this miniport.
-        use nv_win_core::gpu::pre_gsp::gm200_topology::read_m40;
-        match read_m40(identity, |offset| ctx.bar0_map.read32(offset)) {
-            Ok(top) => klog::record(
-                b"M40Top",
-                u64::from(top.graphics),
-                u64::from(top.copy[0]),
-                u64::from(top.copy[1]),
-                u64::from(top.copy[2]),
-            ),
-            Err(status) => klog::record(b"M40TopErr", u64::from(status.0), 0, 0, 0),
+        if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Maxwell2
+            && identity.boot_id.chip_id == 0x120
+        {
+            // Probe only. Do not claim usable Windows display/compute until GM200
+            // initialization, DMA/MMU and channel bring-up are wired to this miniport.
+            use nv_win_core::gpu::pre_gsp::gm200_topology::read_m40;
+            match read_m40(identity, |offset| ctx.bar0_map.read32(offset)) {
+                Ok(top) => klog::record(
+                    b"M40Top",
+                    u64::from(top.graphics),
+                    u64::from(top.copy[0]),
+                    u64::from(top.copy[1]),
+                    u64::from(top.copy[2]),
+                ),
+                Err(status) => klog::record(b"M40TopErr", u64::from(status.0), 0, 0, 0),
+            }
+            use nv_win_core::gpu::pre_gsp::gm200_cold_plan::{Rom, plan};
+            use nv_win_core::gpu::pre_gsp::vbios_devinit::is_gpu_posted;
+            match is_gpu_posted(&ctx.bar0_map) {
+                Ok(posted) => klog::record(b"M40Post", u64::from(posted), 0, 0, 0),
+                Err(status) => klog::record(b"M40PostErr", u64::from(status.0), 0, 0, 0),
+            }
+            match crate::firmware::capture_m40_prom(&ctx.bar0_map, ctx.bar0_map.mapped_bytes() as u64) {
+                Ok(buf) => match Rom::new(buf.as_slice()).and_then(|rom| plan(&rom)) {
+                    Ok(plan) => klog::record(
+                        b"M40Plan",
+                        u64::from(plan.devinit.boot_size),
+                        u64::from(plan.devinit.code_size),
+                        u64::from(plan.devinit.data_size),
+                        u64::from(plan.scripts.1),
+                    ),
+                    Err(_) => klog::record(b"M40RomBad", buf.as_slice().len() as u64, 0, 0, 0),
+                },
+                Err(status) => klog::record(b"M40RomErr", u64::from(status.raw() as u32), 0, 0, 0),
+            }
+        } else {
+            klog::record(b"M40BadDie", u64::from(identity.boot_id.chip_id), 0, 0, 0);
         }
         ctx.adapter.stop();
         unsafe {

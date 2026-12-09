@@ -9,6 +9,7 @@
 pub mod acr;
 pub mod falcon;
 pub mod gr;
+pub mod gm200_cold_plan;
 pub mod gm200_topology;
 pub mod mc;
 pub mod pmu;

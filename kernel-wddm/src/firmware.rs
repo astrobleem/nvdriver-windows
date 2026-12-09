@@ -11,6 +11,8 @@ use crate::nt::{
 };
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
+use nv_win_core::gpu::pre_gsp::gm200_cold_plan::{PROM_BASE, prom_extent};
+use nv_win_core::gpu::MmioAccess;
 use nv_win_core::gpu::gsp_boot::driver_store_gsp_filename;
 
 /// Maximum single firmware blob read size (128 MiB guard).
@@ -39,6 +41,30 @@ impl Drop for FirmwareBuffer {
             self.len = 0;
         }
     }
+}
+
+/// Copy the board's already-readable PROM aperture into bounded owned memory.
+/// This never changes ROM shadow controls or touches the contents of DriverStore.
+pub fn capture_m40_prom(
+    mmio: &impl MmioAccess,
+    mapped_bar0_bytes: u64,
+) -> Result<FirmwareBuffer, NtStatus> {
+    let mapped = mapped_bar0_bytes
+        .saturating_sub(u64::from(PROM_BASE))
+        .min(u64::from(u32::MAX)) as u32;
+    let extent = prom_extent(|offset| mmio.read32(PROM_BASE + offset), mapped)
+        .ok_or(NtStatus::NOT_SUPPORTED)?;
+    let len = extent as usize;
+    let ptr = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, len, NVWIN_POOL_TAG) }.cast::<u8>();
+    if ptr.is_null() {
+        return Err(NtStatus::INSUFFICIENT_RESOURCES);
+    }
+    let buf = FirmwareBuffer { ptr, len };
+    let snapshot = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+    for (i, word) in snapshot.chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&mmio.read32(PROM_BASE + (i as u32) * 4).to_le_bytes());
+    }
+    Ok(buf)
 }
 
 /// Reads an arbitrary DriverStore firmware file identified by NT path (`\SystemRoot\...` or `\??\...`).
