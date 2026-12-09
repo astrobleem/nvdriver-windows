@@ -53,7 +53,7 @@ use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use nv_win_abi::wddm::{
     is_supported_dxgk_interface_version, QueryAdapterInfoType,
-    DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3, DXGKDDI_INTERFACE_VERSION_WDDM2_0,
+    DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3,
     IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, UMDRIVERPRIVATE_COMPACT_SIZE,
     UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
@@ -1572,7 +1572,7 @@ pub unsafe fn initialize_miniport_driver(
             c"[nvdriver_wddm] DriverEntry DxgkInitialize(ver=0x%x) -> 0x%08x\n"
                 .as_ptr()
                 .cast(),
-            DXGKDDI_INTERFACE_VERSION_WDDM2_0,
+            ddi_ver,
             status.raw() as u32,
         );
     }
