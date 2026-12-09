@@ -442,3 +442,7 @@ fn preflight_app(rom: &Rom<'_>, app: &PmuApp) -> Result<(), Error> {
 #[cfg(test)]
 #[path = "gm200_cold_plan_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "gm200_cold_replay.rs"]
+mod cold_replay;

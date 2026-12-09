@@ -5,10 +5,10 @@ use super::*;
 use std::vec;
 use std::vec::Vec;
 
-fn put16(b: &mut [u8], at: usize, v: u16) {
+pub(super) fn put16(b: &mut [u8], at: usize, v: u16) {
     b[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
-fn put32(b: &mut [u8], at: usize, v: u32) {
+pub(super) fn put32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -26,7 +26,7 @@ fn image(b: &mut [u8], base: usize, size_512: u16, kind: u8, last: bool) {
 
 /// A 2-image ROM: image 0 (legacy, 0x2000 bytes) holds BIT; image 1 is type 0xe0 and holds
 /// the `'I'` data, PMU table and app, reached through the `imaged_addr` remap.
-fn synthetic_rom() -> Vec<u8> {
+pub(super) fn synthetic_rom() -> Vec<u8> {
     let mut b = vec![0u8; 0x4000];
     image(&mut b, 0, 0x10, 0x00, false);
     image(&mut b, 0x2000, 0x10, 0xe0, true);
