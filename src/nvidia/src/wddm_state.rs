@@ -314,8 +314,13 @@ impl WddmState {
         {
             return Err(NvStatus::INVALID_CLIENT);
         }
+        let slot = self.allocations.iter_mut().find(|a| !a.in_use)
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         let handle = self.next_alloc_handle;
-        self.next_alloc_handle = self.next_alloc_handle.wrapping_add(1);
+        if handle == 0 {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        }
+        self.next_alloc_handle = handle.checked_add(1).ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         let align = desc.alignment.max(0x1000);
         let aligned_size =
             (desc.size.max(0x1000).saturating_add(u64::from(align) - 1)) & !(u64::from(align) - 1);
@@ -335,9 +340,7 @@ impl WddmState {
             pitch: desc.pitch,
             format: desc.format,
         };
-        if let Some(slot) = self.allocations.iter_mut().find(|a| !a.in_use) {
-            *slot = entry;
-        }
+        *slot = entry;
         Ok(entry)
     }
 

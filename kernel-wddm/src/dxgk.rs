@@ -2450,6 +2450,30 @@ unsafe extern "system" fn dxgk_ddi_unload() {
     unsafe { destroy_admin_device() };
 }
 
+const PHYSICAL_ADAPTER_CAPS_26_BYTES: usize = 0x18;
+
+/// Pack exactly the WDK 2.6 reply. Does not extend the existing capability claims.
+/// This path is not a capability provider for unsupported M40 startup.
+#[inline(always)]
+unsafe fn answer_physical_adapter_caps_26(
+    q: &DxgkArgQueryAdapterInfo,
+    ctx: &WddmAdapterContext,
+) -> NtStatusRaw {
+    if q.output_data.is_null() || (q.output_data_size as usize) < PHYSICAL_ADAPTER_CAPS_26_BYTES {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let dev_handle = ctx.dxgk_interface.device_handle as u64;
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(q.output_data.cast::<u8>(), PHYSICAL_ADAPTER_CAPS_26_BYTES)
+    };
+    out.fill(0);
+    out[0x00..0x02].copy_from_slice(&4u16.to_le_bytes());
+    out[0x02..0x04].copy_from_slice(&2u16.to_le_bytes());
+    out[0x08..0x10].copy_from_slice(&dev_handle.to_le_bytes());
+    out[0x10..0x14].copy_from_slice(&0x2u32.to_le_bytes());
+    NtStatus::SUCCESS.raw()
+}
+
 unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     miniport_device_context: Pvoid,
     query: *mut DxgkArgQueryAdapterInfo,
@@ -2516,12 +2540,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::SUCCESS.raw()
             }
         }
+        // Each legacy selector has a different descriptor contract. A
+        // large legacy buffer is still not a QuerySegment4 request.
         Some(
             QueryAdapterInfoType::QuerySegment
             | QueryAdapterInfoType::QuerySegment2
-            | QueryAdapterInfoType::QuerySegment3
-            | QueryAdapterInfoType::QuerySegment4,
-        ) => {
+            | QueryAdapterInfoType::QuerySegment3,
+        ) => NtStatus::NOT_SUPPORTED.raw(),
+        Some(QueryAdapterInfoType::QuerySegment4) => {
             if q.output_data.is_null() || q.output_data_size < 0x28 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
@@ -2600,30 +2626,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 }
             }
         }
-        Some(QueryAdapterInfoType::PhysicalAdapterCaps) => {
-            if q.output_data.is_null() || q.output_data_size < 0x14 {
-                NtStatus::INVALID_PARAMETER.raw()
-            } else {
-                let out = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        q.output_data.cast::<u8>(),
-                        q.output_data_size as usize,
-                    )
-                };
-                let in_handle = u64::from_le_bytes(out[0x08..0x10].try_into().unwrap());
-                let dev_handle = ctx.dxgk_interface.device_handle as u64;
-                klog::record_u64x2(b"PhysAdpH", in_handle, dev_handle);
-                out.fill(0);
-                // +0x00: NumExecutionNodes = 3, +0x02: PagingNodeIndex = 2
-                out[0x00..0x02].copy_from_slice(&4u16.to_le_bytes());
-                out[0x02..0x04].copy_from_slice(&2u16.to_le_bytes());
-                // +0x08: DxgkPhysicalAdapterHandle = DXGKRNL_INTERFACE.DeviceHandle
-                out[0x08..0x10].copy_from_slice(&dev_handle.to_le_bytes());
-                // +0x10: Flags = GpuMmuSupported (bit 1 = 0x2)
-                out[0x10..0x14].copy_from_slice(&0x2u32.to_le_bytes());
-                NtStatus::SUCCESS.raw()
-            }
-        }
+        Some(QueryAdapterInfoType::PhysicalAdapterCaps) => unsafe {
+            answer_physical_adapter_caps_26(q, ctx)
+        },
         Some(QueryAdapterInfoType::DisplayDriverCapsExt) => {
             if q.output_data.is_null() || q.output_data_size < 4 {
                 NtStatus::INVALID_PARAMETER.raw()
@@ -2840,6 +2845,23 @@ unsafe extern "system" fn dxgk_ddi_destroy_device(h_device: Pvoid) -> NtStatusRa
     NtStatus::SUCCESS.raw()
 }
 
+// The prefix contains only wrappers this invocation created successfully.
+// Run before returning a failed batch, never with the state lock held.
+unsafe fn undo_create_allocation_prefix(
+    ctx: &mut WddmAdapterContext,
+    prefix: &mut [DxgkAllocationInfo],
+) {
+    for info in prefix.iter_mut().rev() {
+        let raw = core::mem::replace(&mut info.h_allocation, core::ptr::null_mut());
+        let handle = unsafe { (*raw.cast::<WddmAllocationWrapper>()).handle };
+        {
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            let _ = ctx.wddm_state.destroy_allocation(handle);
+        }
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_create_allocation(
     miniport_device_context: Pvoid,
     args: Pvoid,
@@ -2857,7 +2879,9 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
     let infos = unsafe { core::slice::from_raw_parts_mut(arg.p_allocation_info, count) };
     let mut first_handle: u32 = 0;
 
-    for info in infos.iter_mut() {
+    for index in 0..count {
+        let (prefix, rest) = infos.split_at_mut(index);
+        let info = &mut rest[0];
         let mut alloc_size: u64 = 0x1000;
         let mut seg_pref: u32 = 1; // 1=VRAM, 2=SysMem, 3=VRAM|SysMem
         let mut is_nvdx = false;
@@ -2917,9 +2941,9 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
         //                 while CUDA / 0x40 uses ExistingSysMem (pSystemMem!=NULL).
         let sysmem_only = seg_pref == 2 || (seg_pref & 0x40) != 0;
         let existing_sysmem = !is_nvdx && sysmem_only;
-        let handle = {
+        let entry = {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-            match ctx.wddm_state.create_allocation(&WddmAllocationDesc {
+            ctx.wddm_state.create_allocation(&WddmAllocationDesc {
                 device_handle: 0,
                 size: alloc_size,
                 alignment: 0x1000,
@@ -2928,9 +2952,13 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
                 height: 0,
                 pitch: 0,
                 format: 0,
-            }) {
-                Ok(entry) => entry.handle,
-                Err(e) => return NtStatus::from_nv_status(e).raw(),
+            })
+        };
+        let handle = match entry {
+            Ok(entry) => entry.handle,
+            Err(e) => {
+                unsafe { undo_create_allocation_prefix(ctx, prefix) };
+                return NtStatus::from_nv_status(e).raw();
             }
         };
         if first_handle == 0 {
@@ -2944,6 +2972,11 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             )
         };
         if raw.is_null() {
+            {
+                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                let _ = ctx.wddm_state.destroy_allocation(handle);
+            }
+            unsafe { undo_create_allocation_prefix(ctx, prefix) };
             return NtStatus::INSUFFICIENT_RESOURCES.raw();
         }
         unsafe {
