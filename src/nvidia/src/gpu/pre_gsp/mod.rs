@@ -8,6 +8,8 @@
 
 pub mod acr;
 pub mod falcon;
+pub mod gm200_cold_pmu;
+pub mod gm200_devinit;
 pub mod gr;
 pub mod mc;
 pub mod pmu;
