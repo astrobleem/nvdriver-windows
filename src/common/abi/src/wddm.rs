@@ -6,7 +6,7 @@
 //! - `NvlEscapeHeader` (`0x30` bytes) and `NvAdminIoctlHeader` (`0x0c` bytes, `0x08DE0008`)
 //!   verified from `621.47` `nvlddmkm.sys` (`0x140e4d0f0`) and `nvcuda64.dll` (`0x180283f40`, `0x18028511b`, `0x18041260c`).
 
-use crate::{check, Wire, WireError};
+use crate::{check, NtStatus, Wire, WireError};
 
 /// REA-verified `DXGKDDI_INTERFACE_VERSION_*` constants accepted by `displib!DxgkInitialize`.
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_0: u32 = 0x5023;
@@ -52,6 +52,35 @@ pub const fn is_supported_dxgk_interface_version(version: u32) -> bool {
             | 0xF003
             | 0x10004
     ) || version >= 0x11007
+}
+
+/// Validate the synchronous DxgkCbGetDeviceInformation result for the
+/// existing AddDevice-owned adapter before StartDevice accepts resources.
+/// Pointer-shaped values are opaque identities; this never dereferences
+/// them, admits a product, or declares the adapter operational.
+pub fn validate_start_device_info(
+    callback_status: NtStatus,
+    expected_context: usize,
+    expected_pdo: usize,
+    reported_context: usize,
+    reported_pdo: usize,
+    translated_resources: usize,
+) -> NtStatus {
+    if !callback_status.is_success() {
+        return callback_status;
+    }
+    // This documented synchronous callback returns STATUS_SUCCESS only
+    // when the output is complete.
+    if callback_status != NtStatus::SUCCESS
+        || expected_context == 0
+        || expected_pdo == 0
+        || reported_context != expected_context
+        || reported_pdo != expected_pdo
+        || translated_resources == 0
+    {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    NtStatus::SUCCESS
 }
 
 /// Documented kernel-mode `DXGK_QUERYADAPTERINFOTYPE` values (`d3dkmddi.h`) passed to
@@ -1273,6 +1302,52 @@ impl Wire for EscapeHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_device_info_accepts_only_the_existing_adapter_owner() {
+        let c = 0x1000usize;
+        let p = 0x2000usize;
+        let r = 0x3000usize;
+        assert_eq!(
+            validate_start_device_info(NtStatus::SUCCESS, c, p, c, p, r),
+            NtStatus::SUCCESS
+        );
+        for (ec, ep, rc, rp, resources) in [
+            (0, p, 0, p, r),
+            (c, 0, c, 0, r),
+            (c, p, 0, p, r),
+            (c, p, c, 0, r),
+            (c, p, c + 1, p, r),
+            (c, p, c, p + 1, r),
+            (c, p, p, c, r),
+            (c, p, c, p, 0),
+        ] {
+            assert_eq!(
+                validate_start_device_info(NtStatus::SUCCESS, ec, ep, rc, rp, resources),
+                NtStatus::INVALID_PARAMETER
+            );
+        }
+    }
+
+    #[test]
+    fn start_device_info_preserves_callback_failure_and_refuses_incomplete_status() {
+        let c = 0x1000usize;
+        let p = 0x2000usize;
+        let r = 0x3000usize;
+        for status in [
+            NtStatus::INVALID_PARAMETER,
+            NtStatus::NO_SUCH_DEVICE,
+            NtStatus::INSUFFICIENT_RESOURCES,
+        ] {
+            // No ownership comparison can turn a failed callback into success.
+            assert_eq!(validate_start_device_info(status, c, p, c, p, r), status);
+            assert_eq!(validate_start_device_info(status, c, p, 0, 0, 0), status);
+        }
+        assert_eq!(
+            validate_start_device_info(NtStatus::PENDING, c, p, c, p, r),
+            NtStatus::INVALID_PARAMETER
+        );
+    }
     use core::mem::{align_of, offset_of, size_of};
 
     #[test]

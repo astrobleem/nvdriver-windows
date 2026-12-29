@@ -8,6 +8,7 @@
 
 pub mod acr;
 pub mod falcon;
+pub mod gm200_cold_pmu;
 pub mod gr;
 pub mod mc;
 pub mod pmu;
@@ -159,13 +160,20 @@ mod tests {
         rom[1] = 0xaa;
         rom[0x18..0x1a].copy_from_slice(&0x40u16.to_le_bytes());
         rom[0x40..0x44].copy_from_slice(b"PCIR");
+        rom[0x4a..0x4c].copy_from_slice(&0x18u16.to_le_bytes());
         rom[0x50..0x52].copy_from_slice(&2u16.to_le_bytes()); // 1024 B
         rom[0x55] = 0x80; // last image
         rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        rom[0x106..0x108].copy_from_slice(&0x0100u16.to_le_bytes());
         rom[0x108] = 12; // header size
         rom[0x109] = 6; // token size
         rom[0x10a] = 1; // token count
-        rom[0x10c] = 0x70; // BIT_TOKEN_FALCON_DATA
+        let sum = rom[0x100..0x10c].iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        rom[0x10b] = 0u8.wrapping_sub(sum);
+        rom[0x10c] = b'p'; // BIT_TOKEN_FALCON_DATA, metadata only
+        rom[0x10d] = 2;
+        rom[0x10e..0x110].copy_from_slice(&4u16.to_le_bytes());
+        rom[0x110..0x112].copy_from_slice(&0x200u16.to_le_bytes());
         let rom_info = vbios_devinit::parse_vbios_rom(&rom).unwrap();
         assert_eq!(rom_info.image0_len, 1024);
         assert_eq!(rom_info.bit_header_offset, Some(0x100));

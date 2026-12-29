@@ -120,6 +120,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pre_gsp_startup_classification_includes_all_pre_gsp_families_only() {
+        for arch in [
+            ArchFamily::Maxwell1,
+            ArchFamily::Maxwell2,
+            ArchFamily::Pascal,
+            ArchFamily::Volta,
+        ] {
+            assert!(arch.is_pre_gsp());
+        }
+        for arch in [
+            ArchFamily::Turing,
+            ArchFamily::Ampere,
+            ArchFamily::Hopper,
+            ArchFamily::Ada,
+            ArchFamily::Blackwell1,
+            ArchFamily::Blackwell2,
+            ArchFamily::Rubin,
+        ] {
+            assert!(!arch.is_pre_gsp());
+        }
+    }
+
+    #[test]
     fn decodes_gb202_rtx_5090_and_gv100() {
         // Synthetic GB202 A1 PMC_BOOT_42: arch=0x1b, impl=0x2, major=0xa, minor=0x1
         let gb202_boot42 = (0x1b2_u32 << 20) | (0xa << 16) | (0x1 << 12);

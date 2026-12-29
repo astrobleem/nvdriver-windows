@@ -52,7 +52,7 @@ use crate::sync::SpinLock;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use nv_win_abi::wddm::{
-    is_supported_dxgk_interface_version, QueryAdapterInfoType,
+    is_supported_dxgk_interface_version, validate_start_device_info, QueryAdapterInfoType,
     DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3, DXGKDDI_INTERFACE_VERSION_WDDM2_0,
     IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, UMDRIVERPRIVATE_COMPACT_SIZE,
     UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
@@ -119,6 +119,11 @@ const _: () = {
     assert!(offset_of!(DxgkArgCbNotifyInterruptData, engine_ordinal) == 0x10);
 };
 
+/// WDK DXGKCB_READ_DEVICE_SPACE signature (PASSIVE_LEVEL).
+type DxgkCbReadDeviceSpace = unsafe extern "system" fn(
+    Handle, u32, Pvoid, u32, u32, *mut u32,
+) -> NtStatusRaw;
+
 /// Exact x64 WDDM `DXGKRNL_INTERFACE` (`dispmprt.h`) passed as arg 3 to `DxgkDdiStartDevice`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -140,7 +145,7 @@ pub struct DxgkInterface {
     /// `+0x38`: `DxgkCbQueryServices`
     pub dxgk_cb_query_services: Pvoid,
     /// `+0x40`: `DxgkCbReadDeviceSpace`
-    pub dxgk_cb_read_device_space: Pvoid,
+    pub dxgk_cb_read_device_space: Option<DxgkCbReadDeviceSpace>,
     /// `+0x48`: `DxgkCbSynchronizeExecution`
     pub dxgk_cb_synchronize_execution: Option<
         unsafe extern "system" fn(
@@ -174,6 +179,7 @@ const _: () = {
     assert!(offset_of!(DxgkInterface, device_handle) == 0x08);
     assert!(offset_of!(DxgkInterface, dxgk_cb_get_device_information) == 0x18);
     assert!(offset_of!(DxgkInterface, dxgk_cb_queue_dpc) == 0x30);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_read_device_space) == 0x40);
     assert!(offset_of!(DxgkInterface, dxgk_cb_synchronize_execution) == 0x48);
     assert!(offset_of!(DxgkInterface, dxgk_cb_notify_interrupt) == 0x80);
     assert!(offset_of!(DxgkInterface, dxgk_cb_notify_dpc) == 0x88);
@@ -192,7 +198,7 @@ impl DxgkInterface {
             dxgk_cb_map_memory: core::ptr::null_mut(),
             dxgk_cb_queue_dpc: None,
             dxgk_cb_query_services: core::ptr::null_mut(),
-            dxgk_cb_read_device_space: core::ptr::null_mut(),
+            dxgk_cb_read_device_space: None,
             dxgk_cb_synchronize_execution: None,
             dxgk_cb_unmap_memory: core::ptr::null_mut(),
             dxgk_cb_write_device_space: core::ptr::null_mut(),
@@ -1288,6 +1294,9 @@ const _: () = {
     assert!(offset_of!(DxgkInterface, dxgk_cb_queue_dpc) == 0x30);
     assert!(offset_of!(DxgkInterface, dxgk_cb_notify_interrupt) == 0x80);
     assert!(offset_of!(DxgkInterface, dxgk_cb_notify_dpc) == 0x88);
+    assert!(size_of::<DxgkDeviceInfo>() == 0x50);
+    assert!(offset_of!(DxgkDeviceInfo, miniport_device_context) == 0x00);
+    assert!(offset_of!(DxgkDeviceInfo, physical_device_object) == 0x08);
     assert!(offset_of!(DxgkDeviceInfo, translated_resource_list) == 0x20);
     assert!(offset_of!(DxgkArgSubmitCommandToHwQueue, dma_buffer_virtual_address) == 0x08);
     assert!(offset_of!(DxgkArgSubmitCommandToHwQueue, dma_buffer_size) == 0x10);
@@ -1631,6 +1640,184 @@ unsafe extern "system" fn dxgk_ddi_add_device(
     NtStatus::SUCCESS.raw()
 }
 
+// The SDK's exact DXGK_WHICHSPACE_ROM value is required to construct this
+// private argument. No production construction or invocation is made until
+// the authoritative WDK definition is available.
+#[allow(dead_code)]
+struct WdkExpansionRomSpace(u32);
+
+#[allow(dead_code)]
+struct OwnedExpansionRomScratch(Pvoid);
+
+impl Drop for OwnedExpansionRomScratch {
+    fn drop(&mut self) {
+        // This allocation is ordinary nonpaged CPU memory, not device
+        // memory. Ensure the full owned buffer is cleared before pool free,
+        // even if the optimizer could elide the preceding safe slice fill.
+        let p = self.0.cast::<u8>();
+        for i in 0..nv_win_core::gpu::pre_gsp::vbios_devinit::MAX_EXPANSION_ROM_INPUT {
+            unsafe { core::ptr::write_volatile(p.add(i), 0) };
+        }
+        unsafe { ExFreePoolWithTag(self.0, NVWIN_POOL_TAG) };
+    }
+}
+
+/// Source-side binding for future native startup. The caller must be in
+/// StartDevice at PASSIVE_LEVEL, after the successful owner callback has
+/// been validated and its exact interface has been committed to ctx.
+/// No live call is made by the current pre-GSP refusal path.
+#[allow(dead_code)]
+unsafe fn with_accepted_adapter_rom<T>(
+    ctx: &WddmAdapterContext,
+    space: WdkExpansionRomSpace,
+    consume: impl for<'rom> FnOnce(nv_win_core::gpu::pre_gsp::vbios_devinit::ValidatedExpansionRom<'rom>) -> T,
+) -> Result<T, NtStatus> {
+    use nv_win_core::gpu::pre_gsp::vbios_devinit::{
+        with_validated_expansion_rom, ExpansionRomInputError, MAX_EXPANSION_ROM_INPUT,
+    };
+    let interface = &ctx.dxgk_interface;
+    if ctx.physical_device_object.is_null()
+        || interface.device_handle.is_null()
+        || (interface.size as usize) < core::mem::offset_of!(DxgkInterface, dxgk_cb_read_device_space)
+            + core::mem::size_of::<Option<DxgkCbReadDeviceSpace>>()
+    {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    let read = interface.dxgk_cb_read_device_space.ok_or(NtStatus::NOT_SUPPORTED)?;
+    let allocation = unsafe {
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, MAX_EXPANSION_ROM_INPUT, NVWIN_POOL_TAG)
+    };
+    if allocation.is_null() {
+        return Err(NtStatus::INSUFFICIENT_RESOURCES);
+    }
+    let owned = OwnedExpansionRomScratch(allocation);
+    let scratch = unsafe {
+        core::slice::from_raw_parts_mut(owned.0.cast::<u8>(), MAX_EXPANSION_ROM_INPUT)
+    };
+    with_validated_expansion_rom(scratch, |offset, dest| {
+        let requested = u32::try_from(dest.len()).map_err(|_| NtStatus::INVALID_PARAMETER)?;
+        let mut actual = 0u32;
+        let status = NtStatus(unsafe {
+            read(interface.device_handle, space.0, dest.as_mut_ptr().cast(), offset, requested, &mut actual)
+        });
+        if status != NtStatus::SUCCESS {
+            return Err(status);
+        }
+        Ok(actual as usize)
+    }, consume).map_err(|error| match error {
+        ExpansionRomInputError::Transport(status) => status,
+        ExpansionRomInputError::InexactRead => NtStatus::UNSUCCESSFUL,
+        ExpansionRomInputError::InvalidMetadata(status) => NtStatus::from_nv_status(status),
+    })
+}
+
+// Metadata callers retain their original return value and cleanup contract.
+#[allow(dead_code)]
+unsafe fn inspect_accepted_adapter_rom_metadata(
+    ctx: &WddmAdapterContext,
+    space: WdkExpansionRomSpace,
+) -> Result<nv_win_core::gpu::pre_gsp::vbios_devinit::DevinitRomMetadata, NtStatus> {
+    unsafe { with_accepted_adapter_rom(ctx, space, |rom| rom.metadata()) }
+}
+
+// Independent identity from the same accepted OS PDO is required for the
+// scoped consumer. This type has no production constructor; a file's PCIR
+// metadata, MMIO probe, or display POST is not such identity.
+#[allow(dead_code)]
+struct WdkAcceptedPciIdentity {
+    pdo: *mut DeviceObject,
+    vendor: u16,
+    device: u16,
+}
+
+#[allow(dead_code)]
+unsafe fn with_corroborated_adapter_rom<T>(
+    ctx: &WddmAdapterContext,
+    space: WdkExpansionRomSpace,
+    identity: WdkAcceptedPciIdentity,
+    consume: impl for<'rom> FnOnce(nv_win_core::gpu::pre_gsp::vbios_devinit::ValidatedExpansionRom<'rom>) -> T,
+) -> Result<T, NtStatus> {
+    if identity.pdo.is_null() || identity.pdo != ctx.physical_device_object
+        || identity.vendor == 0 || identity.vendor == u16::MAX
+        || identity.device == 0 || identity.device == u16::MAX
+    {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    // No actual call while official selector and WDK identity/ownership
+    // binding are unavailable. A direct PCIR match corroborates, not
+    // authenticates, the legacy image; it does not confer cold PMU ownership.
+    unsafe { with_accepted_adapter_rom(ctx, space, |rom| {
+        if !rom.matches_legacy_pci_identity(identity.vendor, identity.device) {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        Ok(consume(rom))
+    })? }
+}
+
+// Source-only host transport for the genuine cold PMU reset operation.
+// This ownership cannot be constructed from a probe or a display POST
+// query alone. There is intentionally no call from current StartDevice.
+#[allow(dead_code)]
+struct Gm200ColdPmuStartOwner<'a>(&'a mut WddmAdapterContext);
+
+#[allow(dead_code)]
+struct Gm200PmuResetHost<'a> {
+    map: &'a mut MappedBar0,
+    frequency: u64,
+}
+
+impl MmioAccess for Gm200PmuResetHost<'_> {
+    fn read32(&self, offset: u32) -> u32 { self.map.read32(offset) }
+    fn write32(&mut self, offset: u32, value: u32) { self.map.write32(offset, value); }
+}
+
+impl nv_win_core::gpu::pre_gsp::gm200_cold_pmu::Gm200ColdPmuHost for Gm200PmuResetHost<'_> {
+    fn monotonic_100ns(&mut self) -> Result<u64, nv_win_abi::NvStatus> {
+        let counter = unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) };
+        let ticks = u64::try_from(counter).map_err(|_| nv_win_abi::NvStatus::TIMEOUT)?;
+        let whole = (ticks / self.frequency).checked_mul(10_000_000);
+        let fraction = (ticks % self.frequency).checked_mul(10_000_000).map(|x| x / self.frequency);
+        whole.and_then(|w| fraction.and_then(|f| w.checked_add(f))).ok_or(nv_win_abi::NvStatus::TIMEOUT)
+    }
+    fn wait_short(&mut self) {
+        unsafe { crate::nt::KeStallExecutionProcessor(50) };
+    }
+    fn wait_completion_poll(&mut self) -> Result<(), nv_win_abi::NvStatus> {
+        // This uncalled owner requires PASSIVE_LEVEL and no held spin lock.
+        let delay_100ns: i64 = -10_000;
+        let status = NtStatus(unsafe { crate::nt::KeDelayExecutionThread(0, 0, &delay_100ns) });
+        if status == NtStatus::SUCCESS { Ok(()) } else { Err(nv_win_abi::NvStatus::TIMEOUT) }
+    }
+}
+
+impl Gm200ColdPmuStartOwner<'_> {
+    /// Requires true exclusive cold pre-TOP adapter ownership and PASSIVE_LEVEL.
+    /// Caller must retain this owner if the returned cleanup state is unconfirmed.
+    #[allow(dead_code)]
+    fn reset_pmu(&mut self) -> Result<nv_win_core::gpu::pre_gsp::gm200_cold_pmu::Gm200PmuScrubReceipt,
+        nv_win_core::gpu::pre_gsp::gm200_cold_pmu::Gm200PmuResetError> {
+        use nv_win_core::gpu::pre_gsp::gm200_cold_pmu::{
+            reset_owned_cold_gm200_pmu, Gm200PmuResetError, PmuResetCleanup,
+        };
+        let refused = || Gm200PmuResetError {
+            status: nv_win_abi::NvStatus::NOT_SUPPORTED,
+            cleanup: PmuResetCleanup::NotAttempted,
+        };
+        let ctx = &mut *self.0;
+        let identity = ctx.adapter.identity.ok_or_else(refused)?;
+        if !ctx.poller_thread.is_null() || ctx.physical_device_object.is_null()
+            || ctx.dxgk_interface.device_handle.is_null() {
+            return Err(refused());
+        }
+        let mut frequency = 0i64;
+        let _ = unsafe { crate::nt::KeQueryPerformanceCounter(&mut frequency) };
+        let frequency = u64::try_from(frequency).map_err(|_| refused())?;
+        if frequency == 0 { return Err(refused()); }
+        let mut host = Gm200PmuResetHost { map: &mut ctx.bar0_map, frequency };
+        reset_owned_cold_gm200_pmu(&mut host, identity.arch_family, identity.boot_id.chip_id)
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_start_device(
     miniport_device_context: Pvoid,
     dxgk_start_info: *const DxgkStartInfo,
@@ -1638,30 +1825,22 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     number_of_video_present_sources: *mut u32,
     number_of_children: *mut u32,
 ) -> NtStatusRaw {
-    if miniport_device_context.is_null() || dxgk_interface.is_null() {
+    if miniport_device_context.is_null()
+        || dxgk_start_info.is_null()
+        || dxgk_interface.is_null()
+        || number_of_video_present_sources.is_null()
+        || number_of_children.is_null()
+    {
         return NtStatus::INVALID_PARAMETER.raw();
     }
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    ctx.dxgk_interface = unsafe { *dxgk_interface };
-    if !dxgk_start_info.is_null() {
-        let si = unsafe { &*dxgk_start_info };
-        ctx.adapter_luid =
-            (u64::from(si.adapter_luid_high as u32) << 32) | u64::from(si.adapter_luid_low);
-    }
-    for f in &LAST_NOTIFIED_NODE_FENCE {
-        f.store(0, Ordering::Release);
-    }
-    for f in &LAST_SUBMITTED_NODE_FENCE {
-        f.store(0, Ordering::Release);
-    }
-    for f in &ctx.last_completed_fence {
-        f.store(0, Ordering::Release);
-    }
-    ctx.d3d_q_head.store(0, Ordering::Release);
-    ctx.d3d_q_tail.store(0, Ordering::Release);
-    ctx.gsp_lock.store(0, Ordering::Release);
-    ctx.rm_server.init_zeroed();
+    // The required OS callback must identify this adapter before any
+    // startup state is committed or translated resources are consumed.
+    let interface = unsafe { *dxgk_interface };
+    let Some(get_info) = interface.dxgk_cb_get_device_information else {
+        return NtStatus::INVALID_PARAMETER.raw();
+    };
 
     // Query translated PCI BAR resources via `DXGKRNL_INTERFACE::DxgkCbGetDeviceInformation` (`+0x18`).
     let mut dev_info = DxgkDeviceInfo {
@@ -1676,19 +1855,43 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         docking_state: 0,
         _pad: 0,
     };
-    if let Some(get_info) = ctx.dxgk_interface.dxgk_cb_get_device_information {
-        let st = unsafe { get_info(ctx.dxgk_interface.device_handle, &mut dev_info) };
-        klog::record(
-            b"GetDevInf",
-            u64::from(st as u32),
-            dev_info.translated_resource_list as u64,
-            0,
-            0,
-        );
-        if st < 0 {
-            return st;
-        }
+    let st = unsafe { get_info(interface.device_handle, &mut dev_info) };
+    klog::record(
+        b"GetDevInf",
+        u64::from(st as u32),
+        dev_info.translated_resource_list as u64,
+        0,
+        0,
+    );
+    let owner_status = validate_start_device_info(
+        NtStatus(st),
+        miniport_device_context as usize,
+        ctx.physical_device_object as usize,
+        dev_info.miniport_device_context as usize,
+        dev_info.physical_device_object as usize,
+        dev_info.translated_resource_list as usize,
+    );
+    if owner_status != NtStatus::SUCCESS {
+        return owner_status.raw();
     }
+
+    ctx.dxgk_interface = interface;
+    let si = unsafe { &*dxgk_start_info };
+    ctx.adapter_luid =
+        (u64::from(si.adapter_luid_high as u32) << 32) | u64::from(si.adapter_luid_low);
+    for f in &LAST_NOTIFIED_NODE_FENCE {
+        f.store(0, Ordering::Release);
+    }
+    for f in &LAST_SUBMITTED_NODE_FENCE {
+        f.store(0, Ordering::Release);
+    }
+    for f in &ctx.last_completed_fence {
+        f.store(0, Ordering::Release);
+    }
+    ctx.d3d_q_head.store(0, Ordering::Release);
+    ctx.d3d_q_tail.store(0, Ordering::Release);
+    ctx.gsp_lock.store(0, Ordering::Release);
+    ctx.rm_server.init_zeroed();
 
     let (bar0, bar1, bar2) =
         unsafe { extract_all_bars_from_cm_resource_list(dev_info.translated_resource_list) };
@@ -1761,8 +1964,19 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         );
     }
 
+    // A successful identity probe is not a completed pre-GSP startup.
+    // Until the WDDM backend owns an initialized native pre-GSP session,
+    // leave the adapter stopped and do not publish it or start its poller.
+    if identity.arch_family.is_pre_gsp() {
+        ctx.adapter.stop();
+        unsafe { ctx.bar0_map.unmap() };
+        ctx.bar1_pa = 0;
+        ctx.bar1_size = 0;
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+
     // Attempt live DriverStore GSP-RM boot (coherent DMA + FSP CoT + WPR2 + LibOS3 + R620 MCTP).
-    // Pre-GSP GPUs or unstaged environments cleanly fall back to local RmServer mode.
+    // Unstaged environments currently fall back to local RmServer mode.
     if !ctx.gsp_session.is_null() {
         let mut sbr_restart_pending = false;
         if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2 {
