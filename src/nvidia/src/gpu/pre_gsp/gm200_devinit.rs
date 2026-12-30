@@ -493,6 +493,144 @@ pub(crate) fn gm200_board_region_metadata(rom: &[u8]) -> Result<[Gm200BoardRegio
     Ok([region(meta.devinit_tables)?, region(meta.boot_scripts)?])
 }
 
+/// Source-only requirements of a structurally compatible GM200 Devinit image.
+/// This is not a capacity, authentication, hardware ownership or POST receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gm200DevinitSourceGeometry {
+    pub application: Gm200DevinitApplicationMetadata,
+    pub boot_transfer_bytes: u32,
+    pub code_transfer_bytes: u32,
+    pub instruction_zero_tail_bytes: u32,
+    pub required_imem_end: u32,
+    pub initial_dmem_end: u32,
+    pub table_word_bytes: u32,
+    pub script_word_bytes: u32,
+}
+
+/// Reject static word/block alignment, entry and rounded source-region
+/// failures before a host attempts any PMU reset. Actual reported capacities
+/// and board argument
+/// destinations must still be independently validated during staging.
+pub fn inspect_gm200_devinit_source_geometry(
+    rom: &[u8],
+) -> Result<Gm200DevinitSourceGeometry, NvStatus> {
+    let app = inspect_gm200_devinit_application(rom)?;
+    let regions = gm200_board_region_metadata(rom)?;
+    let invalid = NvStatus::INVALID_ARGUMENT;
+    let padded = |len: u32| {
+        if len == 0 || len & 3 != 0 {
+            None
+        } else {
+            len.checked_add(255).map(|n| n & !255)
+        }
+    };
+    let boot_padded = padded(app.boot_bytes).ok_or(invalid)?;
+    let code_padded = padded(app.code_bytes).ok_or(invalid)?;
+    let boot_end = app
+        .boot_pmu_offset
+        .checked_add(app.boot_bytes)
+        .ok_or(invalid)?;
+    let imem_end = app
+        .code_pmu_offset
+        .checked_add(code_padded)
+        .ok_or(invalid)?;
+    let dmem_end = app
+        .data_pmu_offset
+        .checked_add(app.data_bytes)
+        .ok_or(invalid)?;
+    let arg = app.args_pmu_offset.checked_add(8).ok_or(invalid)?;
+    if app.boot_pmu_offset & 255 != 0
+        || app.code_pmu_offset & 255 != 0
+        || app.boot_pmu_offset.checked_add(boot_padded) != Some(app.code_pmu_offset)
+        || app.data_pmu_offset & 3 != 0
+        || app.data_bytes & 3 != 0
+        || app.init_pmu_offset & 3 != 0
+        || app.init_pmu_offset < app.boot_pmu_offset
+        || app.init_pmu_offset >= boot_end
+        || arg & 3 != 0
+        || arg < app.data_pmu_offset
+        || arg.checked_add(4).is_none_or(|end| end > dmem_end)
+    {
+        return Err(invalid);
+    }
+    Ok(Gm200DevinitSourceGeometry {
+        application: app,
+        boot_transfer_bytes: boot_padded,
+        code_transfer_bytes: code_padded,
+        instruction_zero_tail_bytes: (boot_padded - app.boot_bytes)
+            + (code_padded - app.code_bytes),
+        required_imem_end: imem_end,
+        initial_dmem_end: dmem_end,
+        table_word_bytes: regions[0].submitted_bytes,
+        script_word_bytes: regions[1].submitted_bytes,
+    })
+}
+
+/// Projected destination ranges derived only from the three descriptor-owned
+/// argument words in the initial application-data image. This is an offline
+/// expectation: real PMU readback and reported capacity remain authoritative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gm200ProjectedBoardGeometry {
+    pub(crate) arguments_root: u32,
+    pub table_start: u32,
+    pub table_end: u32,
+    pub scripts_start: u32,
+    pub scripts_end: u32,
+    pub required_dmem_end: u32,
+}
+
+pub fn inspect_gm200_projected_board_geometry(
+    rom: &[u8],
+) -> Result<Gm200ProjectedBoardGeometry, NvStatus> {
+    let g = inspect_gm200_devinit_source_geometry(rom)?;
+    let app = g.application;
+    let invalid = NvStatus::INVALID_ARGUMENT;
+    // In the existing staging order the initial application data is copied
+    // unchanged before any firmware executes. Resolve an argument address
+    // against that source span, not against a ROM-relative destination or a
+    // guessed DMEM capacity. Never expose the surrounding opaque bytes.
+    let word = |address: u32| -> Result<u32, NvStatus> {
+        if address & 3 != 0
+            || address < app.data_pmu_offset
+            || address
+                .checked_add(4)
+                .is_none_or(|end| end > g.initial_dmem_end)
+        {
+            return Err(invalid);
+        }
+        let rel = usize::try_from(address - app.data_pmu_offset).map_err(|_| invalid)?;
+        let offset = app.data_rom_offset.checked_add(rel).ok_or(invalid)?;
+        le32(rom, offset).ok_or(invalid)
+    };
+    let arguments = word(app.args_pmu_offset.checked_add(8).ok_or(invalid)?)?;
+    let table_start = word(arguments.checked_add(8).ok_or(invalid)?)?;
+    let scripts_start = word(arguments.checked_add(16).ok_or(invalid)?)?;
+    let table_end = table_start.checked_add(g.table_word_bytes).ok_or(invalid)?;
+    let scripts_end = scripts_start
+        .checked_add(g.script_word_bytes)
+        .ok_or(invalid)?;
+    let disjoint = |a: (u32, u32), b: (u32, u32)| a.1 <= b.0 || b.1 <= a.0;
+    let initial = (app.data_pmu_offset, g.initial_dmem_end);
+    let table = (table_start, table_end);
+    let scripts = (scripts_start, scripts_end);
+    if table_start & 3 != 0
+        || scripts_start & 3 != 0
+        || !disjoint(table, scripts)
+        || !disjoint(table, initial)
+        || !disjoint(scripts, initial)
+    {
+        return Err(invalid);
+    }
+    Ok(Gm200ProjectedBoardGeometry {
+        arguments_root: arguments,
+        table_start,
+        table_end,
+        scripts_start,
+        scripts_end,
+        required_dmem_end: g.initial_dmem_end.max(table_end).max(scripts_end),
+    })
+}
+
 /// Deliberate size and request limits for one metadata-only input operation.
 /// The callback's actual byte counts, not these limits, determine validity.
 pub const MAX_EXPANSION_ROM_INPUT: usize = 1024 * 1024;
@@ -532,6 +670,14 @@ pub struct ValidatedExpansionRom<'rom> {
 impl ValidatedExpansionRom<'_> {
     pub fn metadata(&self) -> DevinitRomMetadata {
         self.metadata
+    }
+
+    pub fn source_geometry(&self) -> Result<Gm200DevinitSourceGeometry, NvStatus> {
+        inspect_gm200_devinit_source_geometry(self.rom)
+    }
+
+    pub fn projected_board_geometry(&self) -> Result<Gm200ProjectedBoardGeometry, NvStatus> {
+        inspect_gm200_projected_board_geometry(self.rom)
     }
 
     pub fn extent_bytes(&self) -> usize {
@@ -699,6 +845,7 @@ pub(crate) fn artificial_gm200_devinit_metadata_rom() -> [u8; 2048] {
     rom[0x400..0x406].copy_from_slice(&[1, 6, 6, 1, 1, 48]);
     rom[0x406..0x40c].copy_from_slice(&[4, 0, 0, 5, 0, 0]);
     for (field, val) in [
+        (12, 64u32),
         (24, 0u32),
         (28, 256),
         (32, 4),
@@ -1143,6 +1290,66 @@ mod tests {
             inspect_gm200_devinit_application(&broken),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+    }
+
+    #[test]
+    fn gm200_preflight_rejects_static_geometry_before_hardware_access() {
+        let rom = artificial_gm200_devinit_metadata_rom();
+        let g = inspect_gm200_devinit_source_geometry(&rom).unwrap();
+        assert_eq!((g.boot_transfer_bytes, g.code_transfer_bytes), (256, 256));
+        assert_eq!(g.instruction_zero_tail_bytes, 252);
+        assert_eq!(g.required_imem_end, 512);
+        assert_eq!(g.initial_dmem_end, 80);
+        assert_eq!((g.table_word_bytes, g.script_word_bytes), (16, 16));
+        // Individually invalidate instruction alignment, data word alignment,
+        // boot entry, and the arguments word. No real payload is necessary.
+        for (field, value) in [(16, 4u32), (32, 3), (40, 65), (8, 256), (12, 76)] {
+            let mut malformed = rom;
+            malformed[0x500 + field..0x504 + field].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                inspect_gm200_devinit_source_geometry(&malformed),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+        }
+        let mut malformed = rom;
+        malformed[0x194..0x196].copy_from_slice(&2046u16.to_le_bytes());
+        malformed[0x196..0x198].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            inspect_gm200_devinit_source_geometry(&malformed),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn gm200_projected_board_ranges_are_bounded_and_disjoint() {
+        let mut rom = artificial_gm200_devinit_metadata_rom();
+        // Artificial address words only: initial [64,128), table [128,144),
+        // scripts [144,160). Source offsets must never become destinations.
+        rom[0x52c..0x530].copy_from_slice(&64u32.to_le_bytes());
+        for (at, value) in [(0x63c, 80u32), (0x64c, 128), (0x654, 144)] {
+            rom[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let g = inspect_gm200_projected_board_geometry(&rom).unwrap();
+        assert_eq!(
+            (g.table_start, g.table_end, g.scripts_start, g.scripts_end),
+            (128, 144, 144, 160)
+        );
+        assert_eq!(g.required_dmem_end, 160);
+        for (at, value) in [
+            (0x63c, 120u32),
+            (0x63c, u32::MAX),
+            (0x64c, 64),
+            (0x654, 132),
+            (0x654, u32::MAX - 3),
+            (0x654, 145),
+        ] {
+            let mut malformed = rom;
+            malformed[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                inspect_gm200_projected_board_geometry(&malformed),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+        }
     }
 
     #[test]

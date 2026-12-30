@@ -2,9 +2,45 @@
 
 pub(crate) mod bus;
 pub(crate) mod resources;
-use crate::nt::{MmMapIoSpace, MmUnmapIoSpace, Pvoid};
-use nv_win_abi::wddm::PciResourceBar;
+use crate::nt::{Handle, KeGetCurrentIrql, MmMapIoSpace, MmUnmapIoSpace, NtStatusRaw, Pvoid};
+use nv_win_abi::{wddm::PciResourceBar, NtStatus};
 use nv_win_core::gpu::MmioAccess;
+
+/// WDK PHYSICAL_ADDRESS (LARGE_INTEGER), passed by value on x64.
+#[repr(C)]
+pub union WdkPhysicalAddress {
+    pub quad_part: i64,
+}
+const _: () = {
+    assert!(core::mem::size_of::<WdkPhysicalAddress>() == 8);
+    assert!(core::mem::align_of::<WdkPhysicalAddress>() == 8);
+};
+/// dispmprt.h DXGKCB_MAP_MEMORY and DXGKCB_UNMAP_MEMORY. BOOLEAN is u8,
+/// ULONG is u32; MEMORY_CACHING_TYPE is the 32-bit C enumeration.
+pub(crate) type MapMemory = unsafe extern "system" fn(
+    Handle,
+    WdkPhysicalAddress,
+    u32,
+    u8,
+    u8,
+    i32,
+    *mut Pvoid,
+) -> NtStatusRaw;
+pub(crate) type UnmapMemory = unsafe extern "system" fn(Handle, Pvoid) -> NtStatusRaw;
+
+struct WdkBarOwner {
+    handle: Handle,
+    unmap: UnmapMemory,
+    address: Pvoid,
+}
+
+fn callback_status(status: NtStatusRaw) -> NtStatusRaw {
+    if status <= 0 {
+        status
+    } else {
+        NtStatus::UNSUCCESSFUL.raw()
+    }
+}
 
 /// Uncached BAR0 MMIO mapping owned by `WddmAdapterContext`.
 pub struct MappedBar0 {
@@ -12,6 +48,7 @@ pub struct MappedBar0 {
     size: usize,
     secondary: Pvoid,
     secondary_size: usize,
+    wdk: Option<WdkBarOwner>,
 }
 
 impl MappedBar0 {
@@ -27,6 +64,7 @@ impl MappedBar0 {
             size: 0,
             secondary: core::ptr::null_mut(),
             secondary_size: 0,
+            wdk: None,
         }
     }
 
@@ -69,6 +107,107 @@ impl MappedBar0 {
         })
     }
 
+    /// Sole WDK callback mapping path, for the exact PCI M40 receipt.
+    /// The caller supplies only the same captured decoded BAR0; no caller
+    /// address, I/O-space mapping, user mapping, or secondary range.
+    /// At PASSIVE_LEVEL under exclusive StartDevice ownership.
+    pub(crate) unsafe fn map_wdk(
+        &mut self,
+        bar: PciResourceBar,
+        handle: Handle,
+        map: MapMemory,
+        unmap: UnmapMemory,
+    ) -> NtStatusRaw {
+        if !self.base.is_null()
+            || !self.secondary.is_null()
+            || self.wdk.is_some()
+            || handle.is_null()
+            || unsafe { KeGetCurrentIrql() } != 0
+        {
+            return NtStatus::INVALID_PARAMETER.raw();
+        }
+        let Some(n) = valid_length(bar.physical_address, bar.size) else {
+            return NtStatus::INVALID_PARAMETER.raw();
+        };
+        let Ok(length) = u32::try_from(n) else {
+            return NtStatus::INVALID_PARAMETER.raw();
+        };
+        let Some(last) = bar.physical_address.checked_add(bar.size - 1) else {
+            return NtStatus::INVALID_PARAMETER.raw();
+        };
+        if last > i64::MAX as u64 {
+            return NtStatus::INVALID_PARAMETER.raw();
+        }
+        let mut address: Pvoid = core::ptr::null_mut();
+        // WDK: system-space, memory-resource, noncached. Exact successful
+        // return is the ownership grant; error outputs are not addresses.
+        let st = unsafe {
+            map(
+                handle,
+                WdkPhysicalAddress {
+                    quad_part: bar.physical_address as i64,
+                },
+                length,
+                0,
+                0,
+                0,
+                &mut address,
+            )
+        };
+        if st != NtStatus::SUCCESS.raw() {
+            return callback_status(st);
+        }
+        if address.is_null() {
+            return NtStatus::UNSUCCESSFUL.raw();
+        }
+        // Even a malformed successful address is still a mapping we own:
+        // preserve the exact callback/address for cleanup, not for register use.
+        self.wdk = Some(WdkBarOwner {
+            handle,
+            unmap,
+            address,
+        });
+        if (address as usize) & 3 != 0 {
+            return NtStatus::UNSUCCESSFUL.raw();
+        }
+        self.base = address.cast();
+        self.size = n;
+        NtStatus::SUCCESS.raw()
+    }
+
+    pub(crate) fn wdk_owned(&self) -> bool {
+        self.wdk.is_some()
+    }
+
+    /// Complete the WDK pair while the original handle and translated
+    /// resources still belong to this adapter. A failed release keeps the
+    /// ownership receipt but revokes register access; only a later successful
+    /// callback can retire that address. Never fall back to MmUnmapIoSpace.
+    pub(crate) unsafe fn release_wdk(
+        &mut self,
+        handle: Handle,
+        unmap: Option<UnmapMemory>,
+        resources_active: bool,
+    ) -> NtStatusRaw {
+        let Some(owner) = self.wdk.as_ref() else {
+            return NtStatus::SUCCESS.raw();
+        };
+        self.base = core::ptr::null_mut();
+        self.size = 0;
+        if !resources_active
+            || handle != owner.handle
+            || !matches!(unmap, Some(f) if core::ptr::fn_addr_eq(f, owner.unmap))
+            || unsafe { KeGetCurrentIrql() } != 0
+        {
+            return NtStatus::INVALID_PARAMETER.raw();
+        }
+        let st = unsafe { (owner.unmap)(owner.handle, owner.address) };
+        if st == NtStatus::SUCCESS.raw() {
+            self.wdk = None;
+        }
+        callback_status(st)
+    }
+
     /// # Safety
     /// StartDevice owns both translated memory ranges. A failed second
     /// map leaves the first owned until common StartDevice cleanup.
@@ -78,7 +217,7 @@ impl MappedBar0 {
         second: PciResourceBar,
         limit: u64,
     ) -> bool {
-        if !self.base.is_null() || !self.secondary.is_null() {
+        if !self.base.is_null() || !self.secondary.is_null() || self.wdk_owned() {
             return false;
         }
         let Some(first) = (unsafe { Self::map(first) }) else {
@@ -106,6 +245,10 @@ impl MappedBar0 {
     /// Exclusive owner, after quiescing all users. 141937530 releases
     /// the optional second mapping before the register mapping.
     pub unsafe fn unmap(&mut self) {
+        // A callback mapping can only be retired by release_wdk.
+        if self.wdk_owned() {
+            return;
+        }
         if !self.secondary.is_null() {
             unsafe { MmUnmapIoSpace(self.secondary, self.secondary_size) };
             self.secondary = core::ptr::null_mut();

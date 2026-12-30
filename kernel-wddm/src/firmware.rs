@@ -3,11 +3,12 @@
 //! No firmware data is shipped by the driver.
 use crate::nt::{
     AnsiString, DriverObject, ExAllocatePool2, ExFreePoolWithTag, FileStandardInformation, Handle,
-    IoQueryFullDriverPath, IoStatusBlock, ObjectAttributes, RtlAnsiStringToUnicodeString,
-    RtlAppendUnicodeStringToString, RtlCopyUnicodeString, RtlFreeUnicodeString, RtlInitAnsiString,
-    RtlInitUnicodeString, UnicodeString, ZwClose, ZwCreateFile, ZwQueryInformationFile, ZwReadFile,
-    FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_STANDARD_INFORMATION_CLASS,
-    FILE_SYNCHRONOUS_IO_ALERT, GENERIC_READ, OBJ_KERNEL_HANDLE, OBJ_OPENIF, POOL_FLAG_NON_PAGED,
+    IoQueryFullDriverPath, IoStatusBlock, KeAreAllApcsDisabled, KeGetCurrentIrql, ObjectAttributes,
+    RtlAnsiStringToUnicodeString, RtlAppendUnicodeStringToString, RtlCopyUnicodeString,
+    RtlFreeUnicodeString, RtlInitAnsiString, RtlInitUnicodeString, UnicodeString, ZwClose,
+    ZwCreateFile, ZwQueryInformationFile, ZwReadFile, FILE_ATTRIBUTE_NORMAL,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_STANDARD_INFORMATION_CLASS, FILE_SYNCHRONOUS_IO_ALERT,
+    GENERIC_READ, OBJ_KERNEL_HANDLE, OBJ_OPENIF, POOL_FLAG_NON_PAGED,
 };
 use core::{
     ffi::CStr,
@@ -187,6 +188,18 @@ unsafe fn read_file(
     path: &mut UnicodeString,
     handle: &mut Handle,
 ) -> Result<FirmwareBuffer, NtStatus> {
+    unsafe { read_file_bounded(path, handle, None) }
+}
+
+// The legacy acquisition deliberately retains zero-filled short-read tails.
+// Exact mode is distinct: a future signed legacy GPU component loader must
+// never interpret an incomplete file as the original firmware.
+#[inline(never)]
+unsafe fn read_file_bounded(
+    path: &mut UnicodeString,
+    handle: &mut Handle,
+    exact_max_bytes: Option<u32>,
+) -> Result<FirmwareBuffer, NtStatus> {
     let mut iosb = IoStatusBlock::default();
     let mut attributes = ObjectAttributes {
         length: core::mem::size_of::<ObjectAttributes>() as u32,
@@ -214,6 +227,12 @@ unsafe fn read_file(
     if status < 0 {
         return Err(NtStatus(status));
     }
+    if exact_max_bytes.is_some() && (status != 0 || iosb.status != 0 || handle.is_null()) {
+        return Err(NtStatus::UNSUCCESSFUL);
+    }
+    if exact_max_bytes.is_some() {
+        iosb = IoStatusBlock::default();
+    }
     let mut info = FileStandardInformation {
         allocation_size: 0,
         end_of_file: 0,
@@ -237,6 +256,20 @@ unsafe fn read_file(
     let len = u32::try_from(info.end_of_file).map_err(|_| NtStatus::INVALID_PARAMETER)?;
     if len == 0 {
         return Err(NtStatus::INVALID_PARAMETER);
+    }
+    if let Some(max_bytes) = exact_max_bytes {
+        if status != 0
+            || iosb.status != 0
+            || iosb.information != core::mem::size_of::<FileStandardInformation>()
+            || info.directory != 0
+            || info.delete_pending != 0
+        {
+            return Err(NtStatus::UNSUCCESSFUL);
+        }
+        if len > max_bytes {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        iosb = IoStatusBlock::default();
     }
     let ptr = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, len as usize, TAG) };
     if ptr.is_null() {
@@ -264,6 +297,11 @@ unsafe fn read_file(
     if status < 0 {
         return Err(NtStatus(status));
     }
+    if exact_max_bytes.is_some()
+        && (status != 0 || iosb.status != 0 || iosb.information != len as usize)
+    {
+        return Err(NtStatus::UNSUCCESSFUL);
+    }
     Ok(image)
 }
 
@@ -273,6 +311,25 @@ unsafe fn read_file(
 pub unsafe fn load_firmware_file(nt_path: &mut UnicodeString) -> Result<FirmwareBuffer, NtStatus> {
     let mut file = OpenFile::empty();
     unsafe { read_file(nt_path, &mut file.handle) }
+}
+
+/// Exact bounded component read for a future genuine signed legacy firmware
+/// route. This only establishes file completeness, not signature validity,
+/// compatibility, device ownership, or permission to execute it.
+///
+/// # Safety
+/// Caller supplies an internally selected, trusted package path, holds no
+/// spin lock, and permits special kernel APCs. No user-controlled path or
+/// arbitrary firmware loading interface is established by this helper.
+pub unsafe fn load_exact_firmware_file(
+    nt_path: &mut UnicodeString,
+    max_bytes: u32,
+) -> Result<FirmwareBuffer, NtStatus> {
+    if max_bytes == 0 || unsafe { KeGetCurrentIrql() } != 0 || unsafe { KeAreAllApcsDisabled() } != 0 {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    let mut file = OpenFile::empty();
+    unsafe { read_file_bounded(nt_path, &mut file.handle, Some(max_bytes)) }
 }
 
 /// Keep the three inputs and the directory alive through RM setup.
@@ -718,3 +775,298 @@ const fn path_names_file(path: &[u16], prefix: usize, file: &[u8]) -> bool {
 #[cfg(test)]
 #[path = "../../tests/miniport/firmware.rs"]
 pub(crate) mod tests;
+// Fixed, driver-owned relative names, not a user-controlled file interface.
+// The caller obtains only metadata after the complete set has been read, and
+// all pool allocations are released on every return path. No device access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gm200BundleReadError {
+    Directory(NtStatus),
+    Component { index: usize, status: NtStatus },
+    Geometry(nv_win_core::gpu::pre_gsp::gm200_firmware_set::Gm200InputError),
+    Preparation(NtStatus),
+}
+
+use nv_win_core::gpu::pre_gsp::gm200_firmware_set::GM200_PACKAGE_COMPONENTS;
+
+impl OpenFile {
+    fn read_exact_named(
+        directory: &UnicodeString,
+        name: &CStr,
+        exact: u32,
+    ) -> Result<FirmwareBuffer, NtStatus> {
+        let mut file = Self::empty();
+        let mut ansi = AnsiString {
+            length: 0,
+            maximum_length: 0,
+            buffer: null_mut(),
+        };
+        let mut wide = OwnedName(UnicodeString::empty());
+        unsafe {
+            RtlInitAnsiString(&mut ansi, name.as_ptr());
+            let status = RtlAnsiStringToUnicodeString(&mut wide.0, &ansi, 1);
+            if status != 0 {
+                return Err(NtStatus(status));
+            }
+        }
+        let capacity = directory
+            .length
+            .checked_add(wide.0.length)
+            .and_then(|x| x.checked_add(2))
+            .ok_or(NtStatus::INVALID_PARAMETER)?;
+        unsafe {
+            let buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, usize::from(capacity), TAG);
+            if buffer.is_null() {
+                return Err(NtStatus::INSUFFICIENT_RESOURCES);
+            }
+            file.path.buffer = buffer.cast();
+            file.path.maximum_length = capacity;
+            RtlCopyUnicodeString(&mut file.path, directory);
+            if file.path.length != directory.length {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            let status = RtlAppendUnicodeStringToString(&mut file.path, &wide.0);
+            if status != 0 {
+                return Err(NtStatus(status));
+            }
+        }
+        drop(wide);
+        let image = unsafe { read_file_bounded(&mut file.path, &mut file.handle, Some(exact)) }?;
+        if image.as_slice().len() != exact as usize {
+            return Err(NtStatus::REVISION_MISMATCH);
+        }
+        Ok(image)
+    }
+}
+
+/// Owns the exact, geometry-validated Windows acquisition. This is not a
+/// signature verification receipt; no GPU access or execution is provided.
+/// Each component remains owned until consumers finish or the bundle is dropped.
+struct Gm200ComponentStorage {
+    ptr: core::ptr::NonNull<[Option<FirmwareBuffer>; 15]>,
+}
+
+impl Gm200ComponentStorage {
+    fn new() -> Result<Self, Gm200BundleReadError> {
+        type Slots = [Option<FirmwareBuffer>; 15];
+        let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, core::mem::size_of::<Slots>(), TAG) };
+        let ptr = core::ptr::NonNull::new(raw.cast::<Slots>())
+            .ok_or(Gm200BundleReadError::Directory(NtStatus::INSUFFICIENT_RESOURCES))?;
+        // Explicit initialization, independent of the layout of Option.
+        unsafe {
+            let slots = ptr.as_ptr().cast::<Option<FirmwareBuffer>>();
+            for i in 0..15 { slots.add(i).write(None); }
+        }
+        Ok(Self { ptr })
+    }
+    fn slots(&self) -> &[Option<FirmwareBuffer>; 15] {
+        unsafe { self.ptr.as_ref() }
+    }
+    fn slots_mut(&mut self) -> &mut [Option<FirmwareBuffer>; 15] {
+        unsafe { self.ptr.as_mut() }
+    }
+}
+
+impl Drop for Gm200ComponentStorage {
+    fn drop(&mut self) {
+        unsafe {
+            core::ptr::drop_in_place(self.ptr.as_ptr());
+            ExFreePoolWithTag(self.ptr.as_ptr().cast(), TAG);
+        }
+    }
+}
+
+struct Gm200OwnedBundle {
+    #[allow(dead_code)] // Owned buffers retained for the future authenticated loader.
+    components: Gm200ComponentStorage,
+    geometry:nv_win_core::gpu::pre_gsp::gm200_firmware_set::Gm200FirmwareGeometry,
+}
+impl Gm200OwnedBundle {
+    fn geometry(&self)->nv_win_core::gpu::pre_gsp::gm200_firmware_set::Gm200FirmwareGeometry {self.geometry}
+    // Only tests currently consume the retained source buffers, and no public
+    // interface or caller-supplied file name is introduced.
+    fn component(&self,index:usize)->Option<&[u8]>{self.components.slots().get(index)?.as_ref().map(FirmwareBuffer::as_slice)}
+
+    /// Acquire both ordinary host image owners before returning either.
+    /// This does not allocate DMA memory or provide a device address.
+    #[inline(never)]
+    fn prepare_graphics_images(&self) -> Result<Gm200HostImages, NtStatus> {
+        use nv_win_core::gpu::pre_gsp::gm200_acr_metadata::{
+            Gm200GrComponents, prepare_gm200_graphics_images,
+        };
+        let input = |i| -> Result<Gm200GrComponents<'_>, NtStatus> {
+            Ok(Gm200GrComponents {
+                bootloader: self.component(i).ok_or(NtStatus::INVALID_PARAMETER)?,
+                instructions: self.component(i + 1).ok_or(NtStatus::INVALID_PARAMETER)?,
+                data: self.component(i + 2).ok_or(NtStatus::INVALID_PARAMETER)?,
+                signature: self.component(i + 3).ok_or(NtStatus::INVALID_PARAMETER)?,
+            })
+        };
+        let g = self.geometry.graphics;
+        let mut fecs = Gm200HostImage::new(g.fecs.aligned_image_bytes as usize)?;
+        let mut gpccs = Gm200HostImage::new(g.gpccs.aligned_image_bytes as usize)?;
+        let checked = prepare_gm200_graphics_images(
+            input(3)?, input(7)?, fecs.as_mut_slice(), gpccs.as_mut_slice(),
+        ).map_err(NtStatus::from_nv_status)?;
+        if checked != g {
+            return Err(NtStatus::REVISION_MISMATCH);
+        }
+        Ok(Gm200HostImages { fecs, gpccs })
+    }
+}
+
+/// An ordinary, non-DMA kernel pool allocation for the assembled host image.
+const MAX_GM200_HOST_IMAGE: usize = 16 * 1024 * 1024;
+struct Gm200HostImage(FirmwareBuffer);
+impl Gm200HostImage {
+    fn new(len: usize) -> Result<Self, NtStatus> {
+        if len == 0 || len > MAX_GM200_HOST_IMAGE {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let ptr = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, len, TAG) }.cast::<u8>();
+        if ptr.is_null() {
+            return Err(NtStatus::INSUFFICIENT_RESOURCES);
+        }
+        Ok(Self(FirmwareBuffer { ptr, len }))
+    }
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.0.ptr, self.0.len) }
+    }
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+#[allow(dead_code)] // Consumer belongs to the eventual actual startup path.
+struct Gm200HostImages {
+    fecs: Gm200HostImage,
+    gpccs: Gm200HostImage,
+}
+
+/// Acquire and validate the complete known GM200 bundle relative to the live
+/// driver's trusted directory. The result cannot authorize device startup.
+/// # Safety
+/// A live driver object at PASSIVE_LEVEL, with special kernel APCs enabled.
+/// This function has no device handle and performs no GPU access.
+#[inline(never)]
+unsafe fn acquire_driver_store_gm200(driver:*mut DriverObject)->Result<Gm200OwnedBundle,Gm200BundleReadError> {
+    if driver.is_null() || unsafe { KeGetCurrentIrql() } != 0 || unsafe { KeAreAllApcsDisabled() } != 0 {
+        return Err(Gm200BundleReadError::Directory(NtStatus::INVALID_PARAMETER));
+    }
+    let mut directory = OwnedName(UnicodeString::empty());
+    let status = unsafe { IoQueryFullDriverPath(driver, &mut directory.0) };
+    if status != 0 {
+        return Err(Gm200BundleReadError::Directory(NtStatus(status)));
+    }
+    if !directory.truncate_to_directory() {
+        return Err(Gm200BundleReadError::Directory(NtStatus::INVALID_PARAMETER));
+    }
+    let mut components = Gm200ComponentStorage::new()?;
+    for (index, (name, len)) in GM200_PACKAGE_COMPONENTS.iter().enumerate() {
+        components.slots_mut()[index] = Some(
+            OpenFile::read_exact_named(&directory.0, name, *len)
+                .map_err(|status| Gm200BundleReadError::Component { index, status })?,
+        );
+    }
+    let geometry = validate_owned_gm200(components.slots())?;
+    Ok(Gm200OwnedBundle { components, geometry })
+}
+
+// Keep parser argument assembly out of the acquisition stack frame.
+#[inline(never)]
+fn validate_owned_gm200(components: &[Option<FirmwareBuffer>; 15]) -> Result<nv_win_core::gpu::pre_gsp::gm200_firmware_set::Gm200FirmwareGeometry, Gm200BundleReadError> {
+    use nv_win_core::gpu::pre_gsp::gm200_acr_metadata::Gm200GrComponents;
+    use nv_win_core::gpu::pre_gsp::gm200_firmware_set::{
+        Gm200FirmwareInputs, inspect_gm200_firmware_set,
+    };
+    // Every array slot was initialized above or the function returned already.
+    let slice = |index: usize| {
+        components[index]
+            .as_ref()
+            .map(FirmwareBuffer::as_slice)
+            .unwrap_or(&[])
+    };
+    let group = |i: usize| Gm200GrComponents {
+        bootloader: slice(i),
+        instructions: slice(i + 1),
+        data: slice(i + 2),
+        signature: slice(i + 3),
+    };
+    inspect_gm200_firmware_set(Gm200FirmwareInputs {
+        acr_bootloader: slice(0),
+        acr_load: slice(1),
+        acr_unload: slice(2),
+        fecs: group(3),
+        gpccs: group(7),
+        noncontext: slice(11),
+        context: slice(12),
+        bundle: slice(13),
+        method: slice(14),
+    })
+    .map_err(Gm200BundleReadError::Geometry)
+}
+
+/// A complete CPU-owned startup input. All original components stay
+/// live alongside the prepared graphics bytes. This is not a DMA
+/// allocation, a device address, or authentication.
+#[allow(dead_code)] // The hardware backend is still unqualified.
+pub(crate) struct Gm200PreparedBundle {
+    source: Gm200OwnedBundle,
+    images: Gm200HostImages,
+}
+#[allow(dead_code)]
+impl Gm200PreparedBundle {
+    pub(crate) fn geometry(&self) -> nv_win_core::gpu::pre_gsp::gm200_firmware_set::Gm200FirmwareGeometry {
+        self.source.geometry()
+    }
+    pub(crate) fn component(&self, index: usize) -> Option<&[u8]> {
+        self.source.component(index)
+    }
+    pub(crate) fn graphics_images(&self) -> (&[u8], &[u8]) {
+        (self.images.fecs.as_slice(), self.images.gpccs.as_slice())
+    }
+}
+
+/// CPU-only preparation using the same fixed, registered driver package.
+/// A failed image allocation releases all acquired source ownership.
+#[inline(never)]
+unsafe fn prepare_driver_store_gm200(driver: *mut DriverObject) -> Result<Gm200PreparedBundle, Gm200BundleReadError> {
+    let source = unsafe { acquire_driver_store_gm200(driver) }?;
+    let images = source.prepare_graphics_images().map_err(Gm200BundleReadError::Preparation)?;
+    Ok(Gm200PreparedBundle { source, images })
+}
+
+/// Metadata-only wrapper used by the existing StartDevice refusal path.
+/// The acquired component buffers are dropped before returning.
+/// # Safety
+/// The caller holds the live driver registration lease and permits file I/O.
+#[inline(never)]
+pub unsafe fn inspect_driver_store_gm200(driver:*mut DriverObject)->Result<nv_win_core::gpu::pre_gsp::gm200_firmware_set::Gm200FirmwareGeometry,Gm200BundleReadError>{
+    Ok(unsafe {acquire_driver_store_gm200(driver)}?.geometry())
+}
+
+#[path = "firmware/gm200_registration.rs"]
+mod gm200_registration;
+static GM200_DRIVER_REGISTRATION: gm200_registration::Registration = gm200_registration::Registration::new();
+
+/// DriverEntry publishes the OS-supplied object only after registration succeeds.
+pub(crate) unsafe fn register_gm200_driver(driver: *mut DriverObject) {
+    let _ = unsafe {GM200_DRIVER_REGISTRATION.publish(driver)};
+}
+/// Unload closes access to the registration and drains remaining readers.
+pub(crate) unsafe fn unregister_gm200_driver() {
+    unsafe {GM200_DRIVER_REGISTRATION.unpublish()};
+}
+/// Called solely from the exact, already-refused M40 diagnostic path.
+pub(crate) fn inspect_registered_gm200() -> Result<nv_win_core::gpu::pre_gsp::gm200_firmware_set::Gm200FirmwareGeometry,Gm200BundleReadError> {
+    let lease=GM200_DRIVER_REGISTRATION.acquire().ok_or(Gm200BundleReadError::Directory(NtStatus::NOT_SUPPORTED))?;
+    // The lease lasts until every file handle and buffer has been dropped.
+    unsafe {inspect_driver_store_gm200(lease.driver())}
+}
+
+/// Ordinary host preparation for a future qualified startup caller. The
+/// registered-driver lease covers every read; the returned buffers do
+/// not depend on that lease once acquisition and preparation complete.
+#[allow(dead_code)]
+pub(crate) fn prepare_registered_gm200() -> Result<Gm200PreparedBundle, Gm200BundleReadError> {
+    let lease = GM200_DRIVER_REGISTRATION.acquire().ok_or(Gm200BundleReadError::Directory(NtStatus::NOT_SUPPORTED))?;
+    unsafe { prepare_driver_store_gm200(lease.driver()) }
+}

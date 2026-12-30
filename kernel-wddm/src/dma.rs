@@ -6,6 +6,7 @@
 //! `IRQL <= DISPATCH_LEVEL` (free).
 
 pub(crate) mod physical;
+pub(crate) mod contiguous;
 pub mod policy;
 
 use crate::nt::{

@@ -8,6 +8,7 @@ pub mod bar1;
 pub mod dma;
 pub mod dxgk;
 pub mod firmware;
+pub mod gm200_timing;
 pub mod gsp_session;
 pub mod hw_exec;
 #[cfg(not(test))]

@@ -22,6 +22,13 @@ struct State {
     paths: usize,
     strings: isize,
     bad_args: bool,
+    exact_fixture: bool,
+    gm200_fixture: bool,
+    gm200_missing: Option<usize>,
+    gm200_short: Option<usize>,
+    gm200_real: Option<Vec<Vec<u8>>>,
+    reported_read: Option<usize>,
+    read_status: i32,
 }
 std::thread_local! {static STATE:RefCell<State>=RefCell::default();}
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -183,6 +190,21 @@ unsafe extern "system" fn ZwCreateFile(
             || !size.is_null()
             || !ea.is_null()
             || n != 0;
+        if s.gm200_fixture {
+            let index = s.opens.len();
+            let Some((name, len)) = GM200_PACKAGE_COMPONENTS.get(index) else {
+                s.bad_args = true;
+                return -1;
+            };
+            s.bad_args |= path != std::format!(r"\DriverStore\A\{}", name.to_str().unwrap());
+            s.eof = i64::from(*len) - i64::from(s.gm200_short == Some(index));
+            s.opens.push(path);
+            if s.gm200_missing == Some(index) {
+                return -1;
+            }
+            unsafe { out.write(FILE as Handle) };
+            return 0;
+        }
         s.opens.push(path);
         if s.missing & bit != 0 {
             return -1;
@@ -194,7 +216,7 @@ unsafe extern "system" fn ZwCreateFile(
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ZwQueryInformationFile(
     h: Handle,
-    _: *mut IoStatusBlock,
+    ios: *mut IoStatusBlock,
     p: Pvoid,
     n: u32,
     class: u32,
@@ -204,6 +226,12 @@ unsafe extern "system" fn ZwQueryInformationFile(
         unsafe { (*p.cast::<FileStandardInformation>()).end_of_file = s.eof };
         if s.fail == 4 {
             -1
+        } else if s.exact_fixture {
+            unsafe {
+                (*ios).information = n as usize;
+                (*ios).status = 0;
+            }
+            0
         } else {
             1
         }
@@ -232,6 +260,21 @@ unsafe extern "system" fn ZwReadFile(
         s.reads += 1;
         if s.fail == 5 {
             return -1;
+        }
+        if s.exact_fixture {
+            let reported = s.reported_read.unwrap_or(n as usize);
+            unsafe {
+                (*ios).information = reported;
+                (*ios).status = 0;
+                if let Some(real)=s.gm200_real.as_ref() {
+                    let source=&real[s.opens.len()-1];
+                    assert_eq!(source.len(),n as usize);
+                    ptr::copy_nonoverlapping(source.as_ptr(),buf.cast::<u8>(),reported.min(n as usize));
+                } else {
+                    buf.write_bytes(0x5a, reported.min(n as usize));
+                }
+            }
+            return s.read_status;
         }
         unsafe {
             (*ios).information = (n / 2) as usize;
@@ -427,4 +470,270 @@ unsafe extern "system" fn ZwWriteFile(
     _: *const u32,
 ) -> i32 {
     0xc0000022u32 as i32
+}
+
+#[test]
+fn exact_firmware_component_refuses_short_or_oversized_reads_and_releases_owner() {
+    let before = host::pool_balance();
+    for (max, count, status, pass, reads) in [
+        (64, None, 0, true, 1),
+        (63, None, 0, false, 0),
+        (64, Some(63), 0, false, 1),
+        (64, Some(65), 0, false, 1),
+        (64, None, 0x101, false, 1),
+    ] {
+        reset(0, 0, 64);
+        state(|s| {
+            s.exact_fixture = true;
+            s.reported_read = count;
+            s.read_status = status;
+        });
+        let mut path = OwnedName(UnicodeString::empty());
+        unsafe { string(&mut path.0, r"\DriverStore\A\component.bin") };
+        let result = unsafe { load_exact_firmware_file(&mut path.0, max) };
+        assert_eq!(result.is_ok(), pass);
+        if let Ok(image) = result {
+            assert_eq!(image.as_slice(), &[0x5a; 64]);
+        }
+        drop(path);
+        assert_eq!(state(|s| (s.opens.len(), s.closes, s.reads)), (1, 1, reads));
+        check_done(before);
+    }
+    reset(0, 0, 64);
+    let mut path = OwnedName(UnicodeString::empty());
+    unsafe { string(&mut path.0, r"\DriverStore\A\component.bin") };
+    host::set_irql(2);
+    assert_eq!(
+        unsafe { load_exact_firmware_file(&mut path.0, 64) }.err(),
+        Some(NtStatus::INVALID_PARAMETER)
+    );
+    host::set_irql(0);
+    drop(path);
+    assert_eq!(state(|s| s.opens.len()), 0);
+    check_done(before);
+}
+
+#[test]
+fn gm200_bundle_acquisition_owns_all_paths_and_releases_on_each_failure() {
+    let before = host::pool_balance();
+    for missing in 0..15 {
+        reset(0, 0, 1);
+        state(|s| {
+            s.exact_fixture = true;
+            s.gm200_fixture = true;
+            s.gm200_missing = Some(missing);
+        });
+        let result = unsafe { inspect_driver_store_gm200(ptr::dangling_mut()) };
+        assert!(matches!(result,Err(Gm200BundleReadError::Component{index,..}) if index==missing));
+        assert_eq!(
+            state(|s| (s.opens.len(), s.closes, s.reads)),
+            (missing + 1, missing, missing)
+        );
+        check_done(before);
+    }
+    for short in 0..15 {
+        reset(0, 0, 1);
+        state(|s| {
+            s.exact_fixture = true;
+            s.gm200_fixture = true;
+            s.gm200_short = Some(short);
+        });
+        let result = unsafe { inspect_driver_store_gm200(ptr::dangling_mut()) };
+        assert!(
+            matches!(result,Err(Gm200BundleReadError::Component{index,status:NtStatus::REVISION_MISMATCH}) if index==short)
+        );
+        assert_eq!(
+            state(|s| (s.opens.len(), s.closes, s.reads)),
+            (short + 1, short + 1, short + 1)
+        );
+        check_done(before);
+    }
+    reset(0, 0, 1);
+    state(|s| {
+        s.exact_fixture = true;
+        s.gm200_fixture = true;
+    });
+    // The mock bytes are deliberately not genuine firmware: after the exact
+    // complete acquisition, content geometry must still fail and release all.
+    assert!(matches!(
+        unsafe { inspect_driver_store_gm200(ptr::dangling_mut()) },
+        Err(Gm200BundleReadError::Geometry(_))
+    ));
+    assert_eq!(state(|s| (s.opens.len(), s.closes, s.reads)), (15, 15, 15));
+    check_done(before);
+    reset(0, 0, 1);
+    host::set_irql(2);
+    assert!(matches!(
+        unsafe { inspect_driver_store_gm200(ptr::dangling_mut()) },
+        Err(Gm200BundleReadError::Directory(NtStatus::INVALID_PARAMETER))
+    ));
+    host::set_irql(0);
+    assert_eq!(state(|s| s.opens.len()), 0);
+    check_done(before);
+}
+
+
+#[test]
+fn gm200_owned_storage_releases_on_each_pool_failure() {
+    let before = host::pool_balance();
+    // One slot array, then one path and one image per component.
+    for n in 1..=31 {
+        reset(0, 0, 1);
+        state(|s| { s.exact_fixture = true; s.gm200_fixture = true; });
+        host::fail_allocation(n);
+        let result = unsafe { acquire_driver_store_gm200(ptr::dangling_mut()) };
+        host::fail_allocation(0);
+        if n == 1 {
+            assert!(matches!(result, Err(Gm200BundleReadError::Directory(NtStatus::INSUFFICIENT_RESOURCES))));
+        } else {
+            assert!(matches!(result, Err(Gm200BundleReadError::Component { index, .. }) if index == (n - 2) / 2));
+        }
+        assert_eq!(state(|s| s.opens.len()), state(|s| s.closes));
+        check_done(before);
+    }
+}
+
+#[test]
+fn gm200_exact_acquisition_refuses_passive_with_special_apcs_disabled() {
+    let before=host::pool_balance();
+    reset(0,0,64);
+    let mut path=OwnedName(UnicodeString::empty());
+    unsafe{string(&mut path.0,r"\DriverStore\A\component.bin")};
+    host::set_all_apcs_disabled(true);
+    let single=unsafe{load_exact_firmware_file(&mut path.0,64)};
+    let bundle=unsafe{inspect_driver_store_gm200(ptr::dangling_mut())};
+    host::set_all_apcs_disabled(false);
+    assert_eq!(single.err(),Some(NtStatus::INVALID_PARAMETER));
+    assert!(matches!(bundle,Err(Gm200BundleReadError::Directory(NtStatus::INVALID_PARAMETER))));
+    assert_eq!(state(|s|(s.paths,s.opens.len(),s.reads,s.closes)),(0,0,0,0));
+    drop(path);check_done(before);
+}
+
+#[test]
+fn gm200_driver_registration_rundown_preserves_reader_until_last_close() {
+    let registration=gm200_registration::Registration::new();
+    assert!(registration.acquire().is_none());
+    assert!(!unsafe{registration.publish(ptr::null_mut())});
+    assert!(registration.acquire().is_none());
+    assert!(unsafe{registration.publish(ptr::dangling_mut())});
+    assert!(!unsafe{registration.publish(ptr::dangling_mut())});
+    host::set_all_apcs_disabled(true);
+    let rejected=registration.acquire().is_none();
+    host::set_all_apcs_disabled(false);
+    assert!(rejected);
+    assert_eq!(host::critical_depth(),0);
+    let before=host::pool_balance();
+    let lease=registration.acquire().unwrap();
+    assert_eq!(host::critical_depth(),1);
+    assert_eq!(unsafe{KeAreAllApcsDisabled()},0);
+    reset(0,0,1);
+    state(|s|{s.exact_fixture=true;s.gm200_fixture=true;});
+    std::thread::scope(|scope|{
+        let (tx,rx)=std::sync::mpsc::channel();
+        let r=&registration;
+        scope.spawn(move|| {unsafe{r.unpublish()};tx.send(()).unwrap();});
+        // Observe that unpublish has stopped new acquires before confirming it
+        // cannot complete while the original read-side lease is alive.
+        let mut closed=false;
+        for _ in 0..100000 {
+            if registration.acquire().is_none(){closed=true;break;}
+            std::thread::yield_now();
+        }
+        assert!(closed);
+        assert!(rx.try_recv().is_err());
+        let result=unsafe{inspect_driver_store_gm200(lease.driver())};
+        assert!(matches!(result,Err(Gm200BundleReadError::Geometry(_))));
+        assert_eq!(state(|s|(s.opens.len(),s.closes,s.reads)),(15,15,15));
+        check_done(before);
+        assert!(rx.try_recv().is_err());
+        drop(lease);
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    });
+    assert_eq!(host::critical_depth(),0);
+    assert!(registration.acquire().is_none());
+    assert!(!unsafe{registration.publish(ptr::dangling_mut())});
+}
+
+
+/// Opt-in external-fixture witness: genuine package bytes are not embedded in
+/// or redistributed with the test binary. Run only with the actual input set.
+#[test]
+#[ignore = "requires operator-provided genuine GM200 firmware directory"]
+fn gm200_genuine_bundle_passes_windows_acquisition_and_retains_owned_bytes() {
+    let root=std::env::var_os("GM200_TEST_FIRMWARE_DIR").expect("firmware root");
+    let root=std::path::PathBuf::from(root);
+    let mut actual=Vec::new();
+    for (name,expected) in GM200_PACKAGE_COMPONENTS {
+        let relative=name.to_str().unwrap().replace('\\',"/");
+        let bytes=std::fs::read(root.join(relative)).expect("genuine component");
+        assert_eq!(bytes.len(),expected as usize);
+        actual.push(bytes);
+    }
+    let before=host::pool_balance();
+    let registration=gm200_registration::Registration::new();
+    assert!(unsafe {registration.publish(ptr::dangling_mut())});
+    let lease=registration.acquire().unwrap();
+    reset(0,0,1);
+    state(|s|{s.exact_fixture=true;s.gm200_fixture=true;s.gm200_real=Some(actual.clone());});
+    let bundle=unsafe {acquire_driver_store_gm200(lease.driver())}.unwrap();
+    assert_eq!(state(|s|(s.opens.len(),s.closes,s.reads)),(15,15,15));
+    assert_eq!(host::pool_balance(),before+16);
+    for (i,expected) in actual.iter().enumerate(){assert_eq!(bundle.component(i),Some(expected.as_slice()));}
+    assert_eq!(bundle.geometry().footprint.reserved_bytes,262144);
+    assert_eq!(bundle.geometry().method_records,1350);
+    // Deliberately fail each of two allocations while the original owned
+    // source remains live. Neither failure may leak or release that source.
+    for n in 1..=2 {
+        host::fail_allocation(n);
+        let result = bundle.prepare_graphics_images();
+        host::fail_allocation(0);
+        assert!(matches!(result, Err(NtStatus::INSUFFICIENT_RESOURCES)));
+        assert_eq!(host::pool_balance(), before + 16);
+    }
+    let images = bundle.prepare_graphics_images().unwrap();
+    assert_eq!(host::pool_balance(), before + 18);
+    let g = bundle.geometry().graphics;
+    for (image, i, shape) in [
+        (images.fecs.as_slice(), 3, g.fecs),
+        (images.gpccs.as_slice(), 7, g.gpccs),
+    ] {
+        let code = shape.boot_bytes as usize;
+        let data = code + shape.instruction_padded_bytes as usize;
+        let offset = u32::from_le_bytes(actual[i][16..20].try_into().unwrap()) as usize;
+        assert_eq!(image[..code], actual[i][offset..offset + code]);
+        assert_eq!(image[code..code + actual[i+1].len()], actual[i+1]);
+        assert!(image[code + actual[i+1].len()..data].iter().all(|&x| x == 0));
+        assert_eq!(image[data..data + actual[i+2].len()], actual[i+2]);
+        assert!(image[data + actual[i+2].len()..].iter().all(|&x| x == 0));
+    }
+    drop(images);
+    assert_eq!(host::pool_balance(), before + 16);
+    assert_eq!(state(|s| (s.opens.len(), s.closes, s.reads)), (15, 15, 15));
+    drop(bundle);check_done(before);
+    // Exercise the integrated CPU preparation API, not merely two isolated
+    // owners. All fifteen originals and two images survive as a single token.
+    reset(0,0,1);
+    state(|s|{s.exact_fixture=true;s.gm200_fixture=true;s.gm200_real=Some(actual.clone());});
+    let prepared = unsafe { prepare_driver_store_gm200(lease.driver()) }.unwrap();
+    assert_eq!(host::pool_balance(), before+18);
+    assert_eq!(state(|s|(s.opens.len(),s.closes,s.reads)),(15,15,15));
+    assert_eq!(prepared.geometry().graphics, g);
+    assert_eq!(prepared.graphics_images().0.len(),18688);
+    assert_eq!(prepared.graphics_images().1.len(),12544);
+    for (i,bytes) in actual.iter().enumerate() { assert_eq!(prepared.component(i),Some(bytes.as_slice())); }
+    drop(prepared);check_done(before);
+    // Acquisition uses 31 allocations. Fail each of the two immediately
+    // following image allocations and require cleanup of the whole bundle.
+    for n in 32..=33 {
+        reset(0,0,1);
+        state(|s|{s.exact_fixture=true;s.gm200_fixture=true;s.gm200_real=Some(actual.clone());});
+        host::fail_allocation(n);
+        let outcome = unsafe { prepare_driver_store_gm200(lease.driver()) };
+        host::fail_allocation(0);
+        assert!(matches!(outcome,Err(Gm200BundleReadError::Preparation(NtStatus::INSUFFICIENT_RESOURCES))));
+        assert_eq!(state(|s|(s.opens.len(),s.closes,s.reads)),(15,15,15));
+        check_done(before);
+    }
+    drop(lease);unsafe{registration.unpublish()};
+    assert!(registration.acquire().is_none());
 }

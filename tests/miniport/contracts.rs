@@ -4970,10 +4970,16 @@ fn device_info_preserves_callback_status_and_unwinds_startup_resources() {
         };
         ctx.dxgk_interface.device_handle = from_mut(&mut input).cast();
         ctx.dxgk_interface.dxgk_cb_get_device_information = Some(provide);
-        assert_eq!(unsafe { capture_device_info(ctx) }, input.status);
+        let os = ctx.dxgk_interface;
+        let scope = gm200_rom::StartScope::new(&os);
+        let (status, receipt) = unsafe { capture_device_info(ctx, &scope) };
+        assert_eq!(status, input.status);
+        assert!(receipt.is_none());
         assert_eq!(crate::host::pool_balance(), 0);
         input.status = 0x4000_0001;
-        assert_eq!(unsafe { capture_device_info(ctx) }, input.status);
+        let (status, receipt) = unsafe { capture_device_info(ctx, &scope) };
+        assert_eq!(status, input.status);
+        assert!(receipt.is_none());
         input.list.fill(0);
         input.name.fill(0);
         assert_eq!(ctx.rm_server.system_memory_bytes, 0x10_0000_0000);
@@ -4988,6 +4994,756 @@ fn device_info_preserves_callback_status_and_unwinds_startup_resources() {
         };
         assert_eq!(crate::host::pool_balance(), 0);
         assert!(!ctx.resources.active());
+    });
+}
+
+/// Only synthetic directory metadata; no authentic ROM or firmware.
+fn gm200_metadata_fixture() -> [u8; 2048] {
+    let mut rom = [0u8; 2048];
+    rom[..2].copy_from_slice(&[0x55, 0xaa]);
+    rom[0x18..0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+    rom[0x40..0x44].copy_from_slice(b"PCIR");
+    rom[0x44..0x46].copy_from_slice(&0x10deu16.to_le_bytes());
+    rom[0x46..0x48].copy_from_slice(&0x17fdu16.to_le_bytes());
+    rom[0x4a..0x4c].copy_from_slice(&0x18u16.to_le_bytes());
+    rom[0x50..0x52].copy_from_slice(&4u16.to_le_bytes());
+    rom[0x55] = 0x80;
+    rom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 2, 0]);
+    rom[0x10b] = 0u8.wrapping_sub(
+        rom[0x100..0x10c]
+            .iter()
+            .fold(0u8, |a, b| a.wrapping_add(*b)),
+    );
+    rom[0x10c..0x118].copy_from_slice(&[b'I', 1, 28, 0, 0x80, 1, b'p', 2, 4, 0, 0xc0, 1]);
+    for (n, val) in [0x200u16, 16, 0x240, 16].iter().enumerate() {
+        let at = 0x180 + 20 + n * 2;
+        rom[at..at + 2].copy_from_slice(&val.to_le_bytes());
+    }
+    rom[0x1c0..0x1c4].copy_from_slice(&0x400u32.to_le_bytes());
+    rom
+}
+
+struct Gm200Mock {
+    status: NtStatusRaw,
+    context: Pvoid,
+    pdo: *mut DeviceObject,
+    list: [u32; 10],
+    name: [u16; 2],
+    rom: [u8; 2048],
+    calls: usize,
+    mode: u8,
+    bad_request: bool,
+    map_calls: usize,
+    unmap_calls: usize,
+    map_status: NtStatusRaw,
+    unmap_status: NtStatusRaw,
+    map_mode: u8,
+    mapped: [u32; 1024],
+}
+
+unsafe extern "system" fn gm200_get_info(handle: Handle, out: *mut DxgkDeviceInfo) -> NtStatusRaw {
+    let m = unsafe { &mut *handle.cast::<Gm200Mock>() };
+    let info = unsafe { &mut *out };
+    info.miniport_device_context = m.context;
+    info.physical_device_object = m.pdo;
+    info.translated_resource_list = m.list.as_ptr().cast();
+    info.device_registry_path = UnicodeString {
+        length: 2,
+        maximum_length: 4,
+        buffer: m.name.as_mut_ptr(),
+    };
+    m.status
+}
+
+unsafe extern "system" fn gm200_read_mock(
+    handle: Handle,
+    space: u32,
+    out: Pvoid,
+    offset: u32,
+    len: u32,
+    read: *mut u32,
+) -> NtStatusRaw {
+    let m = unsafe { &mut *handle.cast::<Gm200Mock>() };
+    m.calls += 1;
+    let end = offset as usize + len as usize;
+    if space != 0x5269_6350 || len == 0 || end > m.rom.len() || read.is_null() || out.is_null() {
+        m.bad_request = true;
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            m.rom.as_ptr().add(offset as usize),
+            out.cast::<u8>(),
+            len as usize,
+        );
+        *read = match m.mode {
+            1 => len - 1,
+            2 => len + 1,
+            _ => len,
+        };
+    }
+    match m.mode {
+        3 => NtStatus::UNSUCCESSFUL.raw(),
+        4 => 0x4000_0001,
+        _ => NtStatus::SUCCESS.raw(),
+    }
+}
+
+unsafe extern "system" fn gm200_map_mock(
+    handle: Handle,
+    physical: crate::pci::WdkPhysicalAddress,
+    length: u32,
+    io: u8,
+    user: u8,
+    caching: i32,
+    address: *mut Pvoid,
+) -> NtStatusRaw {
+    let m = unsafe { &mut *handle.cast::<Gm200Mock>() };
+    m.map_calls += 1;
+    if unsafe { physical.quad_part } != 0x10000
+        || length != 0x1000
+        || io != 0
+        || user != 0
+        || caching != 0
+        || address.is_null()
+    {
+        m.bad_request = true;
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    if !unsafe { *address }.is_null() {
+        m.bad_request = true;
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe {
+        *address = match m.map_mode {
+            1 => null_mut(),
+            2 => m.mapped.as_mut_ptr().cast::<u8>().add(1).cast(),
+            _ => m.mapped.as_mut_ptr().cast(),
+        };
+    }
+    m.map_status
+}
+
+unsafe extern "system" fn gm200_unmap_mock(handle: Handle, address: Pvoid) -> NtStatusRaw {
+    let m = unsafe { &mut *handle.cast::<Gm200Mock>() };
+    m.unmap_calls += 1;
+    let expected: Pvoid = match m.map_mode {
+        2 => unsafe { m.mapped.as_mut_ptr().cast::<u8>().add(1).cast() },
+        _ => m.mapped.as_mut_ptr().cast(),
+    };
+    if address != expected {
+        m.bad_request = true;
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    m.unmap_status
+}
+
+unsafe extern "system" fn gm200_other_unmap(_handle: Handle, _address: Pvoid) -> NtStatusRaw {
+    NtStatus::NOT_SUPPORTED.raw()
+}
+
+fn gm200_identity() -> nv_win_core::gpu::ProbedIdentity {
+    use nv_win_core::gpu::{chip_arch::BootId, gsp_boot::DEFAULT_GSP_ABI};
+    nv_win_core::gpu::ProbedIdentity {
+        boot0: 0x1200_00a1,
+        boot42: 0x1201_0000,
+        boot_id: BootId::decode(0x1200_00a1, 0x1201_0000),
+        arch_family: ArchFamily::Maxwell2,
+        gsp_abi: DEFAULT_GSP_ABI,
+        gsp_firmware: None,
+        pci_device_id: 0x17fd,
+        pci_subsys_id: 0,
+    }
+}
+
+fn gm200_fixture(ctx: &mut WddmAdapterContext, mock: &mut Gm200Mock, pdo: *mut DeviceObject) {
+    ctx.physical_device_object = pdo;
+    mock.context = from_mut(ctx).cast();
+    mock.pdo = pdo;
+    ctx.pci_snapshot.config[..4].copy_from_slice(&[0xde, 0x10, 0xfd, 0x17]);
+    ctx.dxgk_interface.size = size_of::<DxgkInterface>() as u32;
+    ctx.dxgk_interface.version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
+    ctx.dxgk_interface.device_handle = from_mut(mock).cast();
+    ctx.dxgk_interface.dxgk_cb_get_device_information = Some(gm200_get_info);
+    ctx.dxgk_interface.dxgk_cb_read_device_space = Some(gm200_read_mock);
+    ctx.dxgk_interface.dxgk_cb_map_memory = Some(gm200_map_mock);
+    ctx.dxgk_interface.dxgk_cb_unmap_memory = Some(gm200_unmap_mock);
+}
+
+fn gm200_mock() -> Gm200Mock {
+    Gm200Mock {
+        status: 0,
+        context: null_mut(),
+        pdo: null_mut(),
+        list: [1, 5, 7, 1, 1, 3, 0x10000, 0, 0x1000, 0],
+        name: [65, 0],
+        rom: gm200_metadata_fixture(),
+        calls: 0,
+        mode: 0,
+        bad_request: false,
+        map_calls: 0,
+        unmap_calls: 0,
+        map_status: 0,
+        unmap_status: 0,
+        map_mode: 0,
+        mapped: [0x1234_5678; 1024],
+    }
+}
+
+#[test]
+fn gm200_wdk_bar_pair_uses_only_translated_bar0_and_preserves_refusal() {
+    // Type-check the exact x64 WDK declarations and callback fields.
+    let _: crate::pci::MapMemory = gm200_map_mock;
+    let _: crate::pci::UnmapMemory = gm200_unmap_mock;
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+        let os = ctx.dxgk_interface;
+        let scope = gm200_rom::StartScope::new(&os);
+        let (status, owner) = unsafe { capture_device_info(ctx, &scope) };
+        assert_eq!(status, 0);
+        // The original callback's storage may disappear after capture.
+        mock.list.fill(0);
+        unsafe { ctx.resources.decode() }.unwrap();
+        let balance = crate::host::pool_balance();
+        assert_eq!(unsafe { map_start_bar0(ctx, owner.as_ref(), 0) }, 0);
+        assert_eq!(crate::host::pool_balance(), balance);
+        assert_eq!((mock.map_calls, mock.unmap_calls), (1, 0));
+        assert!(ctx.bar0_map.wdk_owned());
+        assert_eq!(ctx.bar0_map.read32(0), 0x1234_5678);
+        assert!(!mock.bad_request);
+        assert_eq!(
+            unsafe {
+                gm200_rom::refused_status(ctx, owner, &gm200_identity(), 0, NtStatus::NOT_SUPPORTED)
+            },
+            NtStatus::NOT_SUPPORTED.raw()
+        );
+        let mut sources = 0x1234;
+        let mut children = 0x5678;
+        assert_eq!(
+            unsafe {
+                finish_start(
+                    from_mut(ctx),
+                    NtStatus::NOT_SUPPORTED.raw(),
+                    &mut sources,
+                    &mut children,
+                )
+            },
+            NtStatus::NOT_SUPPORTED.raw()
+        );
+        assert_eq!((sources, children), (0x1234, 0x5678));
+        assert_eq!((mock.map_calls, mock.unmap_calls), (1, 1));
+        assert!(!ctx.bar0_map.wdk_owned());
+        assert!(!ctx.resources.active());
+        assert_eq!(ctx.bar0_map.read32(0), u32::MAX);
+        assert_eq!(unsafe { release_device_info(ctx) }, 0);
+        assert_eq!(mock.unmap_calls, 1);
+        assert_eq!(crate::host::pool_balance(), 0);
+    });
+}
+
+#[test]
+fn gm200_wdk_map_rejects_invalid_results_and_pairs_successful_malformed_address() {
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        for (status, mode, expected, paired) in [
+            (
+                NtStatus::INSUFFICIENT_RESOURCES.raw(),
+                0,
+                NtStatus::INSUFFICIENT_RESOURCES.raw(),
+                false,
+            ),
+            (0x4000_0001, 0, NtStatus::UNSUCCESSFUL.raw(), false),
+            (0, 1, NtStatus::UNSUCCESSFUL.raw(), false),
+            (0, 2, NtStatus::UNSUCCESSFUL.raw(), true),
+        ] {
+            let mut mock = gm200_mock();
+            gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+            mock.map_status = status;
+            mock.map_mode = mode;
+            let os = ctx.dxgk_interface;
+            let scope = gm200_rom::StartScope::new(&os);
+            let (_, owner) = unsafe { capture_device_info(ctx, &scope) };
+            unsafe { ctx.resources.decode() }.unwrap();
+            assert_eq!(unsafe { map_start_bar0(ctx, owner.as_ref(), 0) }, expected);
+            assert_eq!(mock.map_calls, 1);
+            assert_eq!(ctx.bar0_map.read32(0), u32::MAX);
+            assert_eq!(ctx.bar0_map.wdk_owned(), paired);
+            assert_eq!(unsafe { release_device_info(ctx) }, 0);
+            assert_eq!(mock.unmap_calls, usize::from(paired));
+            assert!(!mock.bad_request);
+            assert_eq!(crate::host::pool_balance(), 0);
+        }
+    });
+}
+
+#[test]
+fn gm200_wdk_receipt_rejects_changed_owner_and_no_direct_fallback() {
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        for case in 0..8 {
+            let mut mock = gm200_mock();
+            gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+            if case == 0 {
+                ctx.dxgk_interface.dxgk_cb_map_memory = None;
+            }
+            if case == 1 {
+                ctx.dxgk_interface.dxgk_cb_unmap_memory = None;
+            }
+            let os = ctx.dxgk_interface;
+            let scope = gm200_rom::StartScope::new(&os);
+            let (_, owner) = unsafe { capture_device_info(ctx, &scope) };
+            unsafe { ctx.resources.decode() }.unwrap();
+            match case {
+                2 => ctx.dxgk_interface.dxgk_cb_unmap_memory = Some(gm200_other_unmap),
+                3 => ctx.dxgk_interface.device_handle = null_mut(),
+                4 => ctx.physical_device_object = null_mut(),
+                5 => crate::host::set_irql(2),
+                _ => {}
+            }
+            let pci_status = if case == 6 { 0x4000_0001 } else { 0 };
+            let receipt = if case == 7 { None } else { owner.as_ref() };
+            assert_eq!(
+                unsafe { map_start_bar0(ctx, receipt, pci_status) },
+                NtStatus::NOT_SUPPORTED.raw()
+            );
+            assert_eq!((mock.map_calls, mock.unmap_calls), (0, 0));
+            assert_eq!(ctx.bar0_map.read32(0), u32::MAX);
+            crate::host::set_irql(0);
+            ctx.dxgk_interface = os;
+            assert_eq!(unsafe { release_device_info(ctx) }, 0);
+            assert_eq!(crate::host::pool_balance(), 0);
+        }
+    });
+}
+
+#[test]
+fn gm200_wdk_failed_unmap_retains_owner_and_retries_only_the_original_callback() {
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+        let os = ctx.dxgk_interface;
+        let scope = gm200_rom::StartScope::new(&os);
+        let (_, owner) = unsafe { capture_device_info(ctx, &scope) };
+        unsafe { ctx.resources.decode() }.unwrap();
+        let balance = crate::host::pool_balance();
+        assert_eq!(unsafe { map_start_bar0(ctx, owner.as_ref(), 0) }, 0);
+        mock.unmap_status = NtStatus::UNSUCCESSFUL.raw();
+        let mut sources = 41;
+        let mut children = 42;
+        assert_eq!(
+            unsafe {
+                finish_start(
+                    from_mut(ctx),
+                    NtStatus::NOT_SUPPORTED.raw(),
+                    &mut sources,
+                    &mut children,
+                )
+            },
+            NtStatus::NOT_SUPPORTED.raw()
+        );
+        assert_eq!((sources, children), (41, 42));
+        assert!(ctx.bar0_map.wdk_owned());
+        assert!(ctx.resources.active());
+        assert_eq!(ctx.bar0_map.read32(0), u32::MAX);
+        assert_eq!(crate::host::pool_balance(), balance);
+        assert_eq!(mock.unmap_calls, 1);
+        let si = DxgkStartInfo {
+            required_dma_queue_entry: 0,
+            adapter_guid: [0; 16],
+            adapter_luid_low: 0,
+            adapter_luid_high: 0,
+        };
+        assert_eq!(
+            unsafe { admit_start(from_mut(ctx).cast(), &si, &os, &mut sources, &mut children) },
+            Err(NtStatus::INSUFFICIENT_RESOURCES.raw())
+        );
+        // No direct unmap and no wrong callback can retire this owner.
+        unsafe { ctx.bar0_map.unmap() };
+        ctx.dxgk_interface.dxgk_cb_unmap_memory = Some(gm200_other_unmap);
+        assert_eq!(
+            unsafe { release_device_info(ctx) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert_eq!(mock.unmap_calls, 1);
+        ctx.dxgk_interface = os;
+        crate::host::set_irql(2);
+        assert_eq!(
+            unsafe { release_device_info(ctx) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        crate::host::set_irql(0);
+        assert_eq!(mock.unmap_calls, 1);
+        mock.unmap_status = 0x4000_0001;
+        assert_eq!(
+            unsafe { release_device_info(ctx) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(mock.unmap_calls, 2);
+        assert!(ctx.bar0_map.wdk_owned());
+        assert!(ctx.resources.active());
+        mock.unmap_status = 0;
+        assert_eq!(unsafe { release_device_info(ctx) }, 0);
+        assert_eq!((mock.map_calls, mock.unmap_calls), (1, 3));
+        assert!(!mock.bad_request);
+        assert!(!ctx.bar0_map.wdk_owned());
+        assert!(!ctx.resources.active());
+        assert_eq!(crate::host::pool_balance(), 0);
+    });
+}
+
+#[test]
+fn gm200_wdk_requires_decoded_memory_and_rejects_invalid_range_before_callback() {
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+        let os = ctx.dxgk_interface;
+        let scope = gm200_rom::StartScope::new(&os);
+        let (_, owner) = unsafe { capture_device_info(ctx, &scope) };
+        // Resource capture alone does not authorize mapping an undecoded BAR.
+        assert_eq!(
+            unsafe { map_start_bar0(ctx, owner.as_ref(), 0) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert_eq!((mock.map_calls, mock.unmap_calls), (0, 0));
+        unsafe { ctx.resources.decode() }.unwrap();
+        // The private transport's narrowing checks must precede callback
+        // invocation. These are synthetic invalid inputs, not hardware ranges.
+        for (physical_address, size) in [
+            (0, 4096),
+            (4096, 0),
+            (4096, u64::from(u32::MAX) + 1),
+            (i64::MAX as u64, 2),
+            (u64::MAX - 1, 4096),
+        ] {
+            assert_eq!(
+                unsafe {
+                    ctx.bar0_map.map_wdk(
+                        nv_win_abi::wddm::PciResourceBar {
+                            physical_address,
+                            size,
+                            ..Default::default()
+                        },
+                        os.device_handle,
+                        gm200_map_mock,
+                        gm200_unmap_mock,
+                    )
+                },
+                NtStatus::INVALID_PARAMETER.raw()
+            );
+        }
+        assert_eq!((mock.map_calls, mock.unmap_calls), (0, 0));
+        assert_eq!(unsafe { release_device_info(ctx) }, 0);
+        assert_eq!(crate::host::pool_balance(), 0);
+    });
+}
+
+#[test]
+fn gm200_wdk_other_pci_uses_original_mapping_only() {
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+        ctx.pci_snapshot.config[2] = 0xfe;
+        let os = ctx.dxgk_interface;
+        let scope = gm200_rom::StartScope::new(&os);
+        let (_, owner) = unsafe { capture_device_info(ctx, &scope) };
+        unsafe { ctx.resources.decode() }.unwrap();
+        assert_eq!(unsafe { map_start_bar0(ctx, owner.as_ref(), 0) }, 0);
+        assert!(!ctx.bar0_map.wdk_owned());
+        assert_eq!((mock.map_calls, mock.unmap_calls), (0, 0));
+        assert_eq!(unsafe { release_device_info(ctx) }, 0);
+        assert_eq!(crate::host::pool_balance(), 0);
+    });
+}
+
+#[test]
+fn gm200_owned_rom_exact_callback_returns_metadata_only() {
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+        let os = ctx.dxgk_interface;
+        let scope = gm200_rom::StartScope::new(&os);
+        let (status, owner) = unsafe { capture_device_info(ctx, &scope) };
+        assert_eq!(status, 0);
+        let balance = crate::host::pool_balance();
+        let metadata = unsafe { owner.unwrap().inspect(ctx, &gm200_identity(), 0) }.unwrap();
+        assert_eq!(metadata.extent, 2048);
+        assert_eq!(
+            (
+                metadata.devinit.devinit_tables.byte_length,
+                metadata.devinit.boot_scripts.byte_length
+            ),
+            (16, 16)
+        );
+        assert_eq!(metadata.devinit.falcon_table_rom_offset, 0x400);
+        assert_eq!(metadata.geometry, Err(nv_win_abi::NvStatus::NOT_SUPPORTED));
+        assert_eq!(metadata.projected, Err(nv_win_abi::NvStatus::NOT_SUPPORTED));
+        assert!(mock.calls >= 3);
+        assert!(!mock.bad_request);
+        assert_eq!(crate::host::pool_balance(), balance);
+        unsafe { release_device_info(ctx) };
+        assert_eq!(crate::host::pool_balance(), 0);
+    });
+}
+
+#[test]
+fn gm200_owned_rom_preserves_nonexact_transport_status_and_rejects_inexact_lengths() {
+    use nv_win_core::gpu::pre_gsp::gm200_devinit::ExpansionRomInputError as I;
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        for mode in 1..=4 {
+            gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+            mock.mode = mode;
+            mock.calls = 0;
+            let os = ctx.dxgk_interface;
+            let scope = gm200_rom::StartScope::new(&os);
+            let (_, owner) = unsafe { capture_device_info(ctx, &scope) };
+            let balance = crate::host::pool_balance();
+            let result = unsafe { owner.unwrap().inspect(ctx, &gm200_identity(), 0) };
+            let error = match mode {
+                1 | 2 => I::InexactRead,
+                3 => I::Transport(NtStatus::UNSUCCESSFUL.raw()),
+                _ => I::Transport(0x4000_0001),
+            };
+            assert_eq!(result, Err(gm200_rom::RomError::Input(error)));
+            assert_eq!(mock.calls, 1);
+            assert!(!mock.bad_request);
+            assert_eq!(crate::host::pool_balance(), balance);
+            unsafe { release_device_info(ctx) };
+            assert_eq!(crate::host::pool_balance(), 0);
+        }
+    });
+}
+
+#[test]
+fn gm200_owned_rom_capture_rejects_owner_mismatch_and_nonexact_status() {
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        for case in 0..5 {
+            gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+            mock.status = 0;
+            match case {
+                0 => mock.status = NtStatus::INVALID_PARAMETER.raw(),
+                1 => mock.status = 0x4000_0001,
+                2 => mock.context = null_mut(),
+                3 => mock.pdo = null_mut(),
+                4 => ctx.dxgk_interface.dxgk_cb_read_device_space = None,
+                _ => unreachable!(),
+            }
+            let os = ctx.dxgk_interface;
+            let scope = gm200_rom::StartScope::new(&os);
+            let (status, owner) = unsafe { capture_device_info(ctx, &scope) };
+            assert_eq!(status, mock.status);
+            assert!(owner.is_none(), "case {case}");
+            assert_eq!(mock.calls, 0);
+            unsafe { release_device_info(ctx) };
+            assert_eq!(crate::host::pool_balance(), 0);
+        }
+    });
+}
+
+#[test]
+fn gm200_owned_rom_reports_source_geometry_without_admitting_start() {
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        // Synthetic directory and descriptor only, no executable firmware.
+        mock.rom[0x400..0x406].copy_from_slice(&[1, 6, 6, 1, 1, 48]);
+        mock.rom[0x406..0x40c].copy_from_slice(&[4, 0, 0, 5, 0, 0]);
+        for (field, value) in [
+            (12, 64u32),
+            (28, 256),
+            (32, 4),
+            (36, 260),
+            (40, 64),
+            (44, 64),
+        ] {
+            mock.rom[0x500 + field..0x504 + field].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [(0x63c, 80u32), (0x64c, 128), (0x654, 144)] {
+            mock.rom[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+        let os = ctx.dxgk_interface;
+        let scope = gm200_rom::StartScope::new(&os);
+        let (status, owner) = unsafe { capture_device_info(ctx, &scope) };
+        assert_eq!(status, 0);
+        let balance = crate::host::pool_balance();
+        let meta = unsafe { owner.unwrap().inspect(ctx, &gm200_identity(), 0) }.unwrap();
+        let g = meta.geometry.unwrap();
+        assert_eq!((g.required_imem_end, g.initial_dmem_end), (512, 128));
+        assert_eq!((g.table_word_bytes, g.script_word_bytes), (16, 16));
+        let board = meta.projected.unwrap();
+        assert_eq!(
+            (
+                board.table_start,
+                board.table_end,
+                board.scripts_start,
+                board.scripts_end
+            ),
+            (128, 144, 144, 160)
+        );
+        assert_eq!(board.required_dmem_end, 160);
+        assert!(!ctx.access.bound());
+        assert_eq!((mock.map_calls, mock.unmap_calls), (0, 0));
+        assert_eq!(crate::host::pool_balance(), balance);
+        unsafe { release_device_info(ctx) };
+        assert_eq!(crate::host::pool_balance(), 0);
+    });
+}
+
+#[test]
+fn gm200_owned_rom_receipt_cannot_read_after_release_or_changed_owner() {
+    use gm200_rom::RomError;
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        for case in 0..6 {
+            gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+            let os = ctx.dxgk_interface;
+            let scope = gm200_rom::StartScope::new(&os);
+            let (_, owner) = unsafe { capture_device_info(ctx, &scope) };
+            match case {
+                0 => unsafe {
+                    release_device_info(ctx);
+                },
+                1 => ctx.physical_device_object = null_mut(),
+                2 => ctx.dxgk_interface.device_handle = null_mut(),
+                3 => crate::host::set_irql(2),
+                4 => ctx.pci_snapshot.config[2] = 0,
+                5 => ctx.access.bind(),
+                _ => unreachable!(),
+            }
+            let result = unsafe { owner.unwrap().inspect(ctx, &gm200_identity(), 0) };
+            let expected = if case == 4 {
+                RomError::Ineligible
+            } else {
+                RomError::Ownership
+            };
+            assert_eq!(result, Err(expected), "case {case}");
+            assert_eq!(mock.calls, 0);
+            crate::host::set_irql(0);
+            ctx.access = Access::default();
+            unsafe { release_device_info(ctx) };
+            assert_eq!(crate::host::pool_balance(), 0);
+        }
+    });
+}
+
+#[test]
+fn gm200_owned_rom_original_refusal_is_authoritative_and_other_family_is_quiet() {
+    use nv_win_core::gpu::start_gate::{start_device_gate, unsupported_start_status, StartGate};
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        for case in 0..5 {
+            gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+            mock.calls = 0;
+            mock.mode = 0;
+            mock.rom = gm200_metadata_fixture();
+            let os = ctx.dxgk_interface;
+            let scope = gm200_rom::StartScope::new(&os);
+            let (_, owner) = unsafe { capture_device_info(ctx, &scope) };
+            let mut identity = gm200_identity();
+            let mut pci_status = 0;
+            match case {
+                1 => mock.mode = 3,
+                2 => mock.rom[0x46] = 0,
+                3 => identity.arch_family = ArchFamily::Pascal,
+                4 => pci_status = 0x4000_0001,
+                _ => {}
+            }
+            assert!(matches!(
+                start_device_gate(identity.arch_family),
+                StartGate::Unsupported(_)
+            ));
+            let balance = crate::host::pool_balance();
+            let mut bundle_calls=0;
+            assert_eq!(
+                unsafe {
+                    gm200_rom::refused_status_with_bundle(
+                        ctx,
+                        owner,
+                        &identity,
+                        pci_status,
+                        unsupported_start_status(),
+                        || {bundle_calls+=1;Err(crate::firmware::Gm200BundleReadError::Directory(NtStatus::NOT_SUPPORTED))},
+                    )
+                },
+                NtStatus::NOT_SUPPORTED.raw()
+            );
+            assert_eq!(bundle_calls, if case==0 {1} else {0});
+            assert_eq!(crate::host::pool_balance(), balance);
+            assert_eq!(mock.calls > 0, case < 3);
+            assert!(!mock.bad_request);
+            unsafe { release_device_info(ctx) };
+            assert_eq!(crate::host::pool_balance(), 0);
+        }
+    });
+}
+
+#[test]
+fn gm200_owned_rom_refuses_mismatched_pcir_and_bad_metadata() {
+    use nv_win_abi::NvStatus;
+    use nv_win_core::gpu::pre_gsp::gm200_devinit::ExpansionRomInputError as I;
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        for case in 0..2 {
+            gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+            mock.rom = gm200_metadata_fixture();
+            mock.calls = 0;
+            if case == 0 {
+                mock.rom[0x46] = 0; // independent M40 PCI ID no longer matches PCIR
+            } else {
+                mock.rom[0] = 0; // invalid image signature
+            }
+            let os = ctx.dxgk_interface;
+            let scope = gm200_rom::StartScope::new(&os);
+            let (_, owner) = unsafe { capture_device_info(ctx, &scope) };
+            let balance = crate::host::pool_balance();
+            let result = unsafe { owner.unwrap().inspect(ctx, &gm200_identity(), 0) };
+            let expected = if case == 0 {
+                gm200_rom::RomError::Identity
+            } else {
+                gm200_rom::RomError::Input(I::InvalidMetadata(NvStatus::INVALID_ARGUMENT))
+            };
+            assert_eq!(result, Err(expected));
+            assert!(mock.calls > 0);
+            assert!(!mock.bad_request);
+            assert_eq!(crate::host::pool_balance(), balance);
+            unsafe { release_device_info(ctx) };
+            assert_eq!(crate::host::pool_balance(), 0);
+        }
+    });
+}
+
+#[test]
+fn gm200_owned_rom_allocation_failure_is_fail_closed_without_callback() {
+    with_adapter(|ctx| {
+        let mut pdo_cookie = 0u8;
+        let mut mock = gm200_mock();
+        gm200_fixture(ctx, &mut mock, from_mut(&mut pdo_cookie).cast());
+        let os = ctx.dxgk_interface;
+        let scope = gm200_rom::StartScope::new(&os);
+        let (_, owner) = unsafe { capture_device_info(ctx, &scope) };
+        let balance = crate::host::pool_balance();
+        crate::host::fail_next_allocation();
+        assert_eq!(
+            unsafe { owner.unwrap().inspect(ctx, &gm200_identity(), 0) },
+            Err(gm200_rom::RomError::Allocation)
+        );
+        assert_eq!(mock.calls, 0);
+        assert_eq!(crate::host::pool_balance(), balance);
+        unsafe { release_device_info(ctx) };
+        assert_eq!(crate::host::pool_balance(), 0);
     });
 }
 

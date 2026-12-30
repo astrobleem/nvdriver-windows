@@ -462,6 +462,13 @@ unsafe extern "system" {
     pub fn KeAcquireSpinLockAtDpcLevel(spin_lock: *mut KSpinLock);
     pub fn KeReleaseSpinLockFromDpcLevel(spin_lock: *mut KSpinLock);
     pub fn KeGetCurrentIrql() -> Kirql;
+    pub fn KeAreAllApcsDisabled() -> u8;
+    pub fn KeEnterCriticalRegion();
+    pub fn KeLeaveCriticalRegion();
+    pub fn ExInitializeRundownProtection(run_ref: *mut usize);
+    pub fn ExAcquireRundownProtection(run_ref: *mut usize) -> u8;
+    pub fn ExReleaseRundownProtection(run_ref: *mut usize);
+    pub fn ExWaitForRundownProtectionRelease(run_ref: *mut usize);
     pub fn KfRaiseIrql(new_irql: Kirql) -> Kirql;
     pub fn KeLowerIrql(previous: Kirql);
     pub fn PsGetCurrentProcessId() -> Handle;

@@ -7,6 +7,8 @@
 mod allocation;
 #[path = "dxgk/clock.rs"]
 mod clock;
+#[path = "dxgk/gm200_rom.rs"]
+mod gm200_rom;
 #[path = "dxgk/intr.rs"]
 pub(crate) mod intr;
 #[path = "dxgk/oc.rs"]
@@ -254,13 +256,13 @@ pub struct DxgkInterface {
     /// `+0x20`: `DxgkCbIndicateChildStatus`
     pub dxgk_cb_indicate_child_status: Pvoid,
     /// `+0x28`: `DxgkCbMapMemory`
-    pub dxgk_cb_map_memory: Pvoid,
+    pub dxgk_cb_map_memory: Option<crate::pci::MapMemory>,
     /// `+0x30`: `DxgkCbQueueDpc`
     pub dxgk_cb_queue_dpc: Option<unsafe extern "system" fn(Handle) -> u8>,
     /// `+0x38`: `DxgkCbQueryServices`
     pub dxgk_cb_query_services: Pvoid,
     /// `+0x40`: `DxgkCbReadDeviceSpace`
-    pub dxgk_cb_read_device_space: Pvoid,
+    pub dxgk_cb_read_device_space: Option<gm200_rom::ReadDeviceSpace>,
     /// `+0x48`: `DxgkCbSynchronizeExecution`
     pub dxgk_cb_synchronize_execution: Option<
         unsafe extern "system" fn(
@@ -272,7 +274,7 @@ pub struct DxgkInterface {
         ) -> NtStatusRaw,
     >,
     /// `+0x50`: `DxgkCbUnmapMemory`
-    pub dxgk_cb_unmap_memory: Pvoid,
+    pub dxgk_cb_unmap_memory: Option<crate::pci::UnmapMemory>,
     /// `+0x58`: `DxgkCbWriteDeviceSpace`
     pub dxgk_cb_write_device_space: Pvoid,
     /// `+0x60`: `DxgkCbIsDevicePresent`
@@ -293,8 +295,11 @@ pub struct DxgkInterface {
 const _: () = {
     assert!(offset_of!(DxgkInterface, device_handle) == 0x08);
     assert!(offset_of!(DxgkInterface, dxgk_cb_get_device_information) == 0x18);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_map_memory) == 0x28);
     assert!(offset_of!(DxgkInterface, dxgk_cb_queue_dpc) == 0x30);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_read_device_space) == 0x40);
     assert!(offset_of!(DxgkInterface, dxgk_cb_synchronize_execution) == 0x48);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_unmap_memory) == 0x50);
     assert!(offset_of!(DxgkInterface, dxgk_cb_notify_interrupt) == 0x80);
     assert!(offset_of!(DxgkInterface, dxgk_cb_notify_dpc) == 0x88);
     assert!(offset_of!(DxgkInterface, dxgk_cb_query_vid_pn_interface) == 0x90);
@@ -335,12 +340,12 @@ impl DxgkInterface {
             dxgk_cb_eval_acpi_method: core::ptr::null_mut(),
             dxgk_cb_get_device_information: None,
             dxgk_cb_indicate_child_status: core::ptr::null_mut(),
-            dxgk_cb_map_memory: core::ptr::null_mut(),
+            dxgk_cb_map_memory: None,
             dxgk_cb_queue_dpc: None,
             dxgk_cb_query_services: core::ptr::null_mut(),
-            dxgk_cb_read_device_space: core::ptr::null_mut(),
+            dxgk_cb_read_device_space: None,
             dxgk_cb_synchronize_execution: None,
-            dxgk_cb_unmap_memory: core::ptr::null_mut(),
+            dxgk_cb_unmap_memory: None,
             dxgk_cb_write_device_space: core::ptr::null_mut(),
             dxgk_cb_is_device_present: core::ptr::null_mut(),
             _reserved_68_80: [core::ptr::null_mut(); 3],
@@ -1781,7 +1786,9 @@ const _: () = {
 
     assert!(offset_of!(DxgkInterface, device_handle) == 0x08);
     assert!(offset_of!(DxgkInterface, dxgk_cb_get_device_information) == 0x18);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_map_memory) == 0x28);
     assert!(offset_of!(DxgkInterface, dxgk_cb_queue_dpc) == 0x30);
+    assert!(offset_of!(DxgkInterface, dxgk_cb_unmap_memory) == 0x50);
     assert!(offset_of!(DxgkInterface, dxgk_cb_notify_interrupt) == 0x80);
     assert!(offset_of!(DxgkInterface, dxgk_cb_notify_dpc) == 0x88);
     assert!(offset_of!(DxgkDeviceInfo, translated_resource_list) == 0x20);
@@ -2200,6 +2207,7 @@ pub unsafe fn initialize_miniport_driver(
     }
     unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
     if status.is_success() {
+        unsafe { crate::firmware::register_gm200_driver(driver_object) };
         let hook_st = unsafe { hook_major_functions(driver_object) };
         klog::record(b"HookMJ", u64::from(hook_st.raw() as u32), 0, 0, 0);
     } else {
@@ -2291,7 +2299,10 @@ const _: () = {
 /// 1419361F0. PASSIVE_LEVEL, exclusive StartDevice with a live
 /// DXGKRNL_INTERFACE. Return the original successful callback status.
 #[inline(never)]
-unsafe fn capture_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
+unsafe fn capture_device_info<'a>(
+    ctx: &mut WddmAdapterContext,
+    scope: &'a gm200_rom::StartScope<'a>,
+) -> (NtStatusRaw, Option<gm200_rom::Owner<'a>>) {
     let mut dev_info = DxgkDeviceInfo {
         miniport_device_context: core::ptr::null_mut(),
         physical_device_object: core::ptr::null_mut(),
@@ -2306,7 +2317,7 @@ unsafe fn capture_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
     };
 
     let Some(get_info) = ctx.dxgk_interface.dxgk_cb_get_device_information else {
-        return NtStatus::INSUFFICIENT_RESOURCES.raw();
+        return (NtStatus::INSUFFICIENT_RESOURCES.raw(), None);
     };
     let st = unsafe { get_info(ctx.dxgk_interface.device_handle, &mut dev_info) };
     klog::record(
@@ -2317,7 +2328,7 @@ unsafe fn capture_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
         0,
     );
     if st < 0 {
-        return st;
+        return (st, None);
     }
     if let Err(err) = unsafe {
         ctx.resources.capture(
@@ -2325,15 +2336,35 @@ unsafe fn capture_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
             &dev_info.device_registry_path,
         )
     } {
-        return err.raw();
+        return (err.raw(), None);
     }
     ctx.rm_server.system_memory_bytes = dev_info.system_memory_size;
-    st
+    // A diagnostic ownership receipt has stricter rules than normal resource
+    // capture, but cannot change the upstream callback's return status.
+    (
+        st,
+        gm200_rom::Owner::after_capture(scope, ctx, &dev_info, st),
+    )
 }
 
 /// 141938158 -> 141937530. PASSIVE_LEVEL after users have stopped,
 /// including unwind of partial StartDevice initialization.
-unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
+unsafe fn release_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
+    // A Windows-callback BAR0 mapping must be released with the same
+    // handle and callback while its captured resources are still owned.
+    // If that fails, keep the receipt/resources and prohibit new access.
+    if ctx.bar0_map.wdk_owned() {
+        let st = unsafe {
+            ctx.bar0_map.release_wdk(
+                ctx.dxgk_interface.device_handle,
+                ctx.dxgk_interface.dxgk_cb_unmap_memory,
+                ctx.resources.active(),
+            )
+        };
+        if st != NtStatus::SUCCESS.raw() {
+            return st;
+        }
+    }
     // 1400F6871/6886 and 1400F53FB/5402 withdraw the object before
     // releasing the group. Registration retirement is a later stage.
     ctx.rm_server.detach_gpu();
@@ -2345,6 +2376,7 @@ unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
     ctx.bar1_pa = 0;
     ctx.bar1_size = 0;
     ctx.fb_bytes = 0;
+    NtStatus::SUCCESS.raw()
 }
 
 /// Fresh GB202 device. 140680460 takes the low revision byte and
@@ -2421,7 +2453,7 @@ unsafe fn start_gsp(
         if let Some(session) = unsafe { ctx.gsp_session.as_mut() } {
             session.release_inactive();
         }
-        unsafe { release_device_info(ctx) };
+        let _ = unsafe { release_device_info(ctx) };
         return Err(status);
     }
     Ok(())
@@ -2459,6 +2491,7 @@ unsafe fn admit_start(
     }
     let ctx = unsafe { &mut *ptr };
     if ctx.resources.active()
+        || ctx.bar0_map.wdk_owned()
         || !ctx.hw_exec.is_null()
         || unsafe { ctx.gsp_session.as_ref() }.is_some_and(|s| s.fsp_sent || s.ready)
     {
@@ -2716,6 +2749,29 @@ unsafe fn finish_start(
     status
 }
 
+/// Match on the independently captured exact PCI identity before the BAR
+/// probe. All other devices retain the existing mapping implementation.
+#[inline(never)]
+unsafe fn map_start_bar0(
+    ctx: &mut WddmAdapterContext,
+    owner: Option<&gm200_rom::Owner<'_>>,
+    pci_status: NtStatusRaw,
+) -> NtStatusRaw {
+    if gm200_rom::is_exact_pci(ctx) {
+        return match owner {
+            Some(owner) => unsafe { owner.map_bar0(ctx, pci_status) },
+            None => NtStatus::NOT_SUPPORTED.raw(),
+        };
+    }
+    let bar0 = ctx.resources.memory(0);
+    let bar1 = ctx.resources.memory(1);
+    if unsafe { ctx.bar0_map.map_ranges(bar0, bar1, 0) } {
+        NtStatus::SUCCESS.raw()
+    } else {
+        NtStatus::INSUFFICIENT_RESOURCES.raw()
+    }
+}
+
 #[inline(never)]
 unsafe fn capture_os_version() -> nv_win_core::rmapi::OsVersionInfo {
     let mut v: crate::nt::OsVersionInfoEx = unsafe { core::mem::zeroed() };
@@ -2758,15 +2814,18 @@ unsafe fn start_runtime(
     ctx.rm_server
         .set_os_version(unsafe { capture_os_version() });
 
-    let st = unsafe { capture_device_info(ctx) };
+    // The interface was checked and copied by admit_start. Keep the capture
+    // receipt tied to this call, never the persistent adapter context.
+    let rom_scope = gm200_rom::StartScope::new(unsafe { &*dxgk_interface });
+    let (st, rom_owner) = unsafe { capture_device_info(ctx, &rom_scope) };
     if st < 0 {
         return st;
     }
     // 1419364D0 captures the ordinary PCI header after GetDeviceInformation
     // and before decoding the translated ranges. Never use a partial read.
-    let st = unsafe { ctx.pci_snapshot.capture(ctx.physical_device_object) };
-    if st < 0 {
-        return st;
+    let mut pci_status = unsafe { ctx.pci_snapshot.capture(ctx.physical_device_object) };
+    if pci_status < 0 {
+        return pci_status;
     }
     if let Err(err) = unsafe { ctx.resources.decode() } {
         return err.raw();
@@ -2776,9 +2835,9 @@ unsafe fn start_runtime(
     // because the bridge forwards no I/O space for its I/O BAR. Every BAR0
     // read is then all ones and the probe fails with Code 43 (#100).
     if unsafe { ensure_memory_decode(ctx) } {
-        let st = unsafe { ctx.pci_snapshot.capture(ctx.physical_device_object) };
-        if st < 0 {
-            return st;
+        pci_status = unsafe { ctx.pci_snapshot.capture(ctx.physical_device_object) };
+        if pci_status < 0 {
+            return pci_status;
         }
     }
     let bar0 = ctx.resources.memory(0);
@@ -2813,8 +2872,9 @@ unsafe fn start_runtime(
     }
     // 1419365A9 starts with a zero limit on the optional second
     // mapping. There is no proven nonzero override on this path.
-    if !unsafe { ctx.bar0_map.map_ranges(bar0, bar1, 0) } {
-        return NtStatus::INSUFFICIENT_RESOURCES.raw();
+    let mapping = unsafe { map_start_bar0(ctx, rom_owner.as_ref(), pci_status) };
+    if mapping != NtStatus::SUCCESS.raw() {
+        return mapping;
     }
     // 1418B4965 initializes the provider. 14193A623 then preserves
     // the adapter choice if a type-29 query already published one.
@@ -2895,6 +2955,12 @@ unsafe fn start_runtime(
         }
     };
 
+    // A mismatched chip behind the exact M40 PCI ID cannot inherit a
+    // different family's admission. The M40 path is still fail closed.
+    if gm200_rom::is_exact_pci(ctx) && !gm200_rom::is_exact_target(&identity) {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+
     // The host RM is attached to this adapter after PCI and BAR admission.
     // As at 1400f6b69, this is independent of subsequent GSP startup.
     let platform = cpu_sample::platform();
@@ -2959,7 +3025,10 @@ unsafe fn start_runtime(
             bar0: &ctx.bar0_map,
         },
     ) {
-        return status.raw();
+        // The original gate refusal remains authoritative. For an exact M40
+        // only, obtain read-only ROM metadata from the same captured owner;
+        // no firmware bytes, device writes, or new startup admission.
+        return unsafe { gm200_rom::refused_status(ctx, rom_owner, &identity, pci_status, status) };
     }
     ctx.adapter.probe_vbios_version(&ctx.bar0_map);
     ctx.rm_server
@@ -3428,7 +3497,10 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
     ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
     ctx.adapter.stop();
-    unsafe { release_device_info(ctx) };
+    let release = unsafe { release_device_info(ctx) };
+    if release != NtStatus::SUCCESS.raw() {
+        return release;
+    }
     ctx.rm_server.unregister_gpu();
     unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
@@ -3972,6 +4044,7 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
 }
 
 unsafe extern "system" fn dxgk_ddi_unload() {
+    unsafe { crate::firmware::unregister_gm200_driver() };
     klog::record(b"Unload", 0, 0, 0, 0);
     unsafe { klog::flush_to_file() };
     unsafe { destroy_admin_device() };

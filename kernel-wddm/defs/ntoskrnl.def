@@ -30,6 +30,13 @@ EXPORTS
     KeClearEvent
     KeDelayExecutionThread
     KeGetCurrentIrql
+    KeAreAllApcsDisabled
+    KeEnterCriticalRegion
+    KeLeaveCriticalRegion
+    ExInitializeRundownProtection
+    ExAcquireRundownProtection
+    ExReleaseRundownProtection
+    ExWaitForRundownProtectionRelease
     KeInitializeEvent
     KeInitializeMutex
     KeInitializeSpinLock

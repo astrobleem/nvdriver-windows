@@ -66,6 +66,11 @@ std::thread_local! {
     pub(crate) static QPC_STEP: core::cell::Cell<i64> = const {core::cell::Cell::new(0)};
     pub(crate) static QPC_READS: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};
     static TEST_IRQL: core::cell::Cell<Kirql> = const {core::cell::Cell::new(0)};
+    static TEST_ALL_APCS_DISABLED: core::cell::Cell<bool> = const {core::cell::Cell::new(false)};
+    static CRITICAL_DEPTH: core::cell::Cell<u32> = const {core::cell::Cell::new(0)};
+    static TIMING_CALLS: core::cell::RefCell<Option<(std::vec::Vec<u32>, std::vec::Vec<(i8, u8, i64)>)>> = const {core::cell::RefCell::new(None)};
+    static TIMING_DELAY_STATUS: core::cell::Cell<crate::nt::NtStatusRaw> = const {core::cell::Cell::new(0)};
+
     static FAIL_AT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static BALANCE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
 }
@@ -77,6 +82,9 @@ pub fn set_ticks(value: i64) {
 pub fn set_irql(value: Kirql) {
     TEST_IRQL.set(value)
 }
+
+pub fn set_all_apcs_disabled(value: bool) {TEST_ALL_APCS_DISABLED.set(value)}
+ pub fn critical_depth() -> u32 {CRITICAL_DEPTH.get()}
 
 pub fn fail_next_allocation() {
     fail_allocation(1)
@@ -314,12 +322,76 @@ extern "system" fn KeGetCurrentIrql() -> Kirql {
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn KeStallExecutionProcessor(_: u32) {}
+extern "system" fn KeAreAllApcsDisabled() -> u8 {u8::from(TEST_ALL_APCS_DISABLED.get() || TEST_IRQL.get()>0)}
+#[unsafe(no_mangle)]
+extern "system" fn KeEnterCriticalRegion(){CRITICAL_DEPTH.set(CRITICAL_DEPTH.get()+1)}
+#[unsafe(no_mangle)]
+extern "system" fn KeLeaveCriticalRegion(){CRITICAL_DEPTH.set(CRITICAL_DEPTH.get().checked_sub(1).unwrap())}
+
+// A host-only atomic model of WDK rundown ownership. Bit zero means closed;
+// each live lease increments the remaining count by two.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ExInitializeRundownProtection(run_ref:*mut usize) {
+    unsafe {core::sync::atomic::AtomicUsize::from_ptr(run_ref)}.store(0,core::sync::atomic::Ordering::Release);
+}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ExAcquireRundownProtection(run_ref:*mut usize)->u8 {
+    use core::sync::atomic::Ordering::*;
+    assert!(CRITICAL_DEPTH.get()>0);
+    let a=unsafe{core::sync::atomic::AtomicUsize::from_ptr(run_ref)};
+    let mut n=a.load(Acquire);
+    loop {
+        if n&1!=0 {return 0;}
+        let Some(next)=n.checked_add(2) else {return 0;};
+        match a.compare_exchange_weak(n,next,AcqRel,Acquire){Ok(_)=>return 1,Err(actual)=>n=actual}
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ExReleaseRundownProtection(run_ref:*mut usize){
+    assert!(CRITICAL_DEPTH.get()>0);
+    let n=unsafe{core::sync::atomic::AtomicUsize::from_ptr(run_ref)}.fetch_sub(2,core::sync::atomic::Ordering::AcqRel);
+    assert!(n>=2);
+}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ExWaitForRundownProtectionRelease(run_ref:*mut usize){
+    use core::sync::atomic::Ordering::*;
+    let a=unsafe{core::sync::atomic::AtomicUsize::from_ptr(run_ref)};
+    a.fetch_or(1,AcqRel);
+    while a.load(Acquire)!=1 {std::thread::yield_now();}
+}
+
+pub fn timing_trace_begin() {
+    TIMING_CALLS.with_borrow_mut(|t| *t = Some((std::vec::Vec::new(), std::vec::Vec::new())));
+}
+pub fn timing_trace_end() -> (std::vec::Vec<u32>, std::vec::Vec<(i8, u8, i64)>) {
+    TIMING_CALLS.with_borrow_mut(|t| t.take().unwrap())
+}
+pub fn set_timing_delay_status(status: crate::nt::NtStatusRaw) {
+    TIMING_DELAY_STATUS.set(status);
+}
+#[unsafe(no_mangle)]
+extern "system" fn KeStallExecutionProcessor(us: u32) {
+    TIMING_CALLS.with_borrow_mut(|t| {
+        if let Some((stalls, _)) = t {
+            stalls.push(us);
+        }
+    });
+}
 
 #[unsafe(no_mangle)]
-extern "system" fn KeDelayExecutionThread(_: i8, _: u8, _: *const i64) -> crate::nt::NtStatusRaw {
+extern "system" fn KeDelayExecutionThread(
+    mode: i8,
+    alertable: u8,
+    interval: *const i64,
+) -> crate::nt::NtStatusRaw {
     trace_event(9, QPC_READS.get() as usize);
-    0
+    TIMING_CALLS.with_borrow_mut(|t| {
+        if let Some((_, delays)) = t {
+            assert!(!interval.is_null());
+            delays.push((mode, alertable, unsafe { *interval }));
+        }
+    });
+    TIMING_DELAY_STATUS.get()
 }
 
 #[unsafe(no_mangle)]

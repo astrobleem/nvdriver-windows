@@ -8,6 +8,10 @@
 
 pub mod acr;
 pub mod falcon;
+pub mod gm200_acr_metadata;
+pub mod gm200_firmware_set;
+pub mod gm200_gr_tables;
+pub mod gm200_wpr_geometry;
 pub mod gm200_cold_pmu;
 pub mod gm200_devinit;
 pub mod gr;

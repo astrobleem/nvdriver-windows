@@ -48,7 +48,7 @@ pub trait Gm200ColdPmuHost: MmioAccess {
     /// A real monotonic high-resolution clock; units of 100 ns.
     fn monotonic_100ns(&mut self) -> Result<u64, NvStatus>;
     /// Brief bounded wait, at a legal host execution level.
-    fn wait_short(&mut self);
+    fn wait_short(&mut self) -> Result<(), NvStatus>;
     /// PASSIVE_LEVEL bounded delay for the actual Devinit mailbox wait.
     fn wait_completion_poll(&mut self) -> Result<(), NvStatus>;
 }
@@ -139,7 +139,7 @@ fn enable_and_wait_for_scrub(
         if elapsed >= SCRUB_WINDOW_100NS {
             return Err(NvStatus::TIMEOUT);
         }
-        host.wait_short();
+        host.wait_short()?;
     }
     Err(NvStatus::TIMEOUT)
 }
@@ -303,8 +303,11 @@ pub struct Gm200PreparedDevinit<'host, 'rom, H: Gm200ColdPmuHost> {
     prepared: Gm200PreparedPmu<'host, H>,
     rom: &'rom [u8],
     metadata: super::gm200_devinit::Gm200DevinitApplicationMetadata,
+    projected: super::gm200_devinit::Gm200ProjectedBoardGeometry,
+    required_imem_end: u32,
     instructions_submitted: bool,
     board_regions_submitted: bool,
+    staging_failed: bool,
     launch_attempted: bool,
 }
 
@@ -325,8 +328,19 @@ pub fn prepare_owned_cold_gm200_devinit<'host, 'rom, H: Gm200ColdPmuHost>(
 ) -> Result<Gm200PreparedDevinit<'host, 'rom, H>, Gm200PmuResetError> {
     // Validate descriptor/ranges before any reset, then keep this exact
     // immutable ROM borrow for both instruction and data submissions.
-    let metadata =
-        super::gm200_devinit::inspect_gm200_devinit_application(rom).map_err(|status| {
+    let source =
+        super::gm200_devinit::inspect_gm200_devinit_source_geometry(rom).map_err(|status| {
+            Gm200PmuResetError {
+                status,
+                cleanup: PmuResetCleanup::NotAttempted,
+            }
+        })?;
+    let metadata = source.application;
+    // Confirm the descriptor-owned board argument layout before the reset.
+    // The projection is only an expected source receipt, never a substitute
+    // for the later hardware readback or the reported physical capacities.
+    let projected =
+        super::gm200_devinit::inspect_gm200_projected_board_geometry(rom).map_err(|status| {
             Gm200PmuResetError {
                 status,
                 cleanup: PmuResetCleanup::NotAttempted,
@@ -337,8 +351,11 @@ pub fn prepare_owned_cold_gm200_devinit<'host, 'rom, H: Gm200ColdPmuHost>(
         prepared,
         rom,
         metadata,
+        projected,
+        required_imem_end: source.required_imem_end,
         instructions_submitted: false,
         board_regions_submitted: false,
+        staging_failed: false,
         launch_attempted: false,
     })
 }
@@ -402,11 +419,85 @@ fn disjoint(a: (u32, u32), b: (u32, u32)) -> bool {
     a.1 <= b.0 || b.1 <= a.0
 }
 
+/// Submission receipts only; no signature, execution, POST, or readiness
+/// claim. The prepared owner must remain alive after successful staging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gm200DevinitStagingReceipt {
+    pub instructions: Gm200ImemSubmission,
+    pub application: Gm200AppDataSubmission,
+    pub board: Gm200BoardRegionSubmission,
+}
+
 impl<H: Gm200ColdPmuHost> Gm200PreparedDevinit<'_, '_, H> {
+    /// After reset/scrub, validate the complete source geometry against the
+    /// reported Falcon capacities and available ports before staging any
+    /// instruction or data word. Individual stages still independently
+    /// re-check their requirements and validate actual argument readback.
+    fn validate_staging_capacity(&self) -> Result<(), NvStatus> {
+        let cap = checked_read(self.prepared.host, PMU_BASE + 0x012c)?;
+        let sizes = checked_read(self.prepared.host, PMU_BASE + super::falcon::FALCON_HWCFG)?;
+        let imem_limit = (sizes & 0x1ff) << 8;
+        let dmem_limit = (sizes & 0x0003_fe00) >> 1;
+        if (cap >> 4) & 3 == 0
+            || (cap >> 8) & 0xf == 0
+            || (cap >> 12) & 0xf == 0
+            || imem_limit == 0
+            || dmem_limit == 0
+        {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self.required_imem_end > imem_limit || self.projected.required_dmem_end > dmem_limit {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        Ok(())
+    }
+
+    /// Single ordered staging transaction for the future authentic board
+    /// owner. If any stage fails, retain the original status, latch the
+    /// failed session against later writes/launch, and make one explicit
+    /// PMU-disable attempt through the same owner. A failed disable must
+    /// remain an ownership-retention error; it never implies release.
+    pub fn stage_all(&mut self) -> Result<Gm200DevinitStagingReceipt, Gm200PmuResetError> {
+        if self.prepared.closed
+            || self.staging_failed
+            || self.instructions_submitted
+            || self.prepared.data_submitted
+            || self.board_regions_submitted
+            || self.launch_attempted
+        {
+            return Err(Gm200PmuResetError {
+                status: NvStatus::STATE_IN_USE,
+                cleanup: PmuResetCleanup::NotAttempted,
+            });
+        }
+        let result = (|| {
+            self.validate_staging_capacity()?;
+            let instructions = self.submit_instruction_image()?;
+            let application = self.submit_application_data()?;
+            let board = self.submit_board_regions()?;
+            Ok(Gm200DevinitStagingReceipt {
+                instructions,
+                application,
+                board,
+            })
+        })();
+        match result {
+            Ok(receipt) => Ok(receipt),
+            Err(status) => {
+                self.staging_failed = true;
+                let cleanup = match self.prepared.abort() {
+                    Ok(proof) => proof,
+                    Err(_) => PmuResetCleanup::OwnershipMustBeRetained,
+                };
+                Err(Gm200PmuResetError { status, cleanup })
+            }
+        }
+    }
+
     /// Submit both opaque descriptor-defined instruction sections using the
     /// normal hardware tags. The secure code is never relabelled nonsecure.
     pub fn submit_instruction_image(&mut self) -> Result<Gm200ImemSubmission, NvStatus> {
-        if self.prepared.closed || self.instructions_submitted {
+        if self.prepared.closed || self.staging_failed || self.instructions_submitted {
             return Err(NvStatus::STATE_IN_USE);
         }
         let app = self.metadata;
@@ -459,7 +550,7 @@ impl<H: Gm200ColdPmuHost> Gm200PreparedDevinit<'_, '_, H> {
     /// The combined source path follows the normal staging order and
     /// keeps the very same immutable ROM borrow used for the instructions.
     pub fn submit_application_data(&mut self) -> Result<Gm200AppDataSubmission, NvStatus> {
-        if !self.instructions_submitted {
+        if self.staging_failed || !self.instructions_submitted {
             return Err(NvStatus::STATE_IN_USE);
         }
         self.prepared
@@ -472,6 +563,7 @@ impl<H: Gm200ColdPmuHost> Gm200PreparedDevinit<'_, '_, H> {
     /// There is no arbitrary host-provided DMEM destination.
     pub fn submit_board_regions(&mut self) -> Result<Gm200BoardRegionSubmission, NvStatus> {
         if self.prepared.closed
+            || self.staging_failed
             || !self.instructions_submitted
             || !self.prepared.data_submitted
             || self.board_regions_submitted
@@ -499,7 +591,7 @@ impl<H: Gm200ColdPmuHost> Gm200PreparedDevinit<'_, '_, H> {
         let app_end = app_base
             .checked_add(self.metadata.data_bytes)
             .ok_or(invalid)?;
-        if app_end > limit {
+        if app_end > limit || self.projected.required_dmem_end > limit {
             return Err(invalid);
         }
 
@@ -515,6 +607,9 @@ impl<H: Gm200ColdPmuHost> Gm200PreparedDevinit<'_, '_, H> {
         // submitted application data span. We read metadata only, while
         // firmware is not executing, and validate all before data writes.
         let arguments = read_dmem_argument(self.prepared.host, argument_pointer)?;
+        if arguments != self.projected.arguments_root {
+            return Err(invalid);
+        }
         let table_field = arguments.checked_add(8).ok_or(invalid)?;
         let scripts_field = arguments.checked_add(16).ok_or(invalid)?;
         if !contains_word(app_base, app_end, table_field)
@@ -524,6 +619,12 @@ impl<H: Gm200ColdPmuHost> Gm200PreparedDevinit<'_, '_, H> {
         }
         let table_dst = read_dmem_argument(self.prepared.host, table_field)?;
         let scripts_dst = read_dmem_argument(self.prepared.host, scripts_field)?;
+        // Accept no alternate destination, even if it would be in range.
+        // The source words were staged unchanged and firmware has not run.
+        // A mismatch must stop before either board-data transfer.
+        if table_dst != self.projected.table_start || scripts_dst != self.projected.scripts_start {
+            return Err(invalid);
+        }
         let table_end = table_dst
             .checked_add(regions[0].submitted_bytes)
             .ok_or(invalid)?;
@@ -593,6 +694,7 @@ impl<H: Gm200ColdPmuHost> Gm200AuthenticDevinitLaunch<'_, '_, '_, H> {
             cleanup: PmuResetCleanup::NotAttempted,
         };
         if session.prepared.closed
+            || session.staging_failed
             || !session.instructions_submitted
             || !session.prepared.data_submitted
             || !session.board_regions_submitted
@@ -674,6 +776,7 @@ mod tests {
         clock: u64,
         scrub_clear_at: Option<u64>,
         constant_clock: bool,
+        fail_short_wait: bool,
         writes: u32,
         id_written: bool,
         fail_cleanup: bool,
@@ -702,6 +805,10 @@ mod tests {
         launch_requests: u32,
         launch_steps: u32,
         completion_waits: u32,
+        observed_completion_on_wait: Option<u64>,
+        completion_clock_error: bool,
+        completion_clock_regress: bool,
+        completion_wait_error: bool,
     }
 
     impl TestHost {
@@ -713,6 +820,7 @@ mod tests {
                 clock: 0,
                 scrub_clear_at: clear_at,
                 constant_clock: false,
+                fail_short_wait: false,
                 writes: 0,
                 id_written: false,
                 fail_cleanup: false,
@@ -741,6 +849,10 @@ mod tests {
                 launch_requests: 0,
                 launch_steps: 0,
                 completion_waits: 0,
+                observed_completion_on_wait: None,
+                completion_clock_error: false,
+                completion_clock_regress: false,
+                completion_wait_error: false,
             }
         }
     }
@@ -853,16 +965,31 @@ mod tests {
 
     impl Gm200ColdPmuHost for TestHost {
         fn monotonic_100ns(&mut self) -> Result<u64, NvStatus> {
+            if self.completion_waits != 0 && self.completion_clock_error {
+                return Err(NvStatus::STATE_IN_USE);
+            }
             Ok(self.clock)
         }
-        fn wait_short(&mut self) {
+        fn wait_short(&mut self) -> Result<(), NvStatus> {
+            if self.fail_short_wait {
+                return Err(NvStatus::STATE_IN_USE);
+            }
             if !self.constant_clock {
                 self.clock += 500;
             }
+            Ok(())
         }
         fn wait_completion_poll(&mut self) -> Result<(), NvStatus> {
             self.completion_waits += 1;
-            if !self.constant_clock {
+            if self.completion_wait_error {
+                return Err(NvStatus::STATE_IN_USE);
+            }
+            if self.completion_clock_regress {
+                self.clock -= 1;
+            } else if let Some(elapsed) = self.observed_completion_on_wait {
+                self.clock += elapsed;
+                self.mailbox |= DEVINIT_COMPLETION_BIT;
+            } else if !self.constant_clock {
                 self.clock += 10_000;
             }
             Ok(())
@@ -911,6 +1038,21 @@ mod tests {
             })
         );
         assert_ne!(host.mc & PMU_ENABLE_MASK, 0);
+        assert!(!host.id_written);
+    }
+
+    #[test]
+    fn gm200_short_wait_error_aborts_scrub_with_confirmed_disable() {
+        let mut host = TestHost::new(None);
+        host.fail_short_wait = true;
+        assert_eq!(
+            reset_owned_cold_gm200_pmu(&mut host, ArchFamily::Maxwell2, 0x120),
+            Err(Gm200PmuResetError {
+                status: NvStatus::STATE_IN_USE,
+                cleanup: PmuResetCleanup::DisabledConfirmed
+            })
+        );
+        assert_eq!(host.mc & PMU_ENABLE_MASK, 0);
         assert!(!host.id_written);
     }
 
@@ -999,9 +1141,19 @@ mod tests {
         assert_eq!(host.data_count, 4);
     }
 
+    fn artificial_combined_app() -> [u8; 2048] {
+        let mut rom = crate::gpu::pre_gsp::gm200_devinit::artificial_gm200_devinit_metadata_rom();
+        // Three synthetic argument words within the original 16-byte data span.
+        // These tests do not ask the host to read this board argument layout.
+        for (at, value) in [(0x638, 128u32), (0x63c, 60), (0x640, 144)] {
+            rom[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        rom
+    }
+
     #[test]
     fn ordered_bound_imem_submission_preserves_secure_tags_and_documented_padding() {
-        let mut rom = crate::gpu::pre_gsp::gm200_devinit::artificial_gm200_devinit_metadata_rom();
+        let mut rom = artificial_combined_app();
         // Artificial words only; no firmware/application execution.
         rom[0x630..0x634].copy_from_slice(&[17, 18, 19, 20]);
         let mut host = TestHost::new(Some(0));
@@ -1039,7 +1191,7 @@ mod tests {
 
     #[test]
     fn bound_imem_submission_refuses_missing_secure_capability_or_small_imem() {
-        let rom = crate::gpu::pre_gsp::gm200_devinit::artificial_gm200_devinit_metadata_rom();
+        let rom = artificial_combined_app();
         for (secure, limit, expected) in [
             (0, 512, NvStatus::NOT_SUPPORTED),
             (1, 256, NvStatus::INVALID_ARGUMENT),
@@ -1072,6 +1224,10 @@ mod tests {
         // Artificial word tails deliberately differ from zero padding.
         rom[0x200..0x208].copy_from_slice(&[21, 22, 23, 24, 25, 26, 27, 28]);
         rom[0x240..0x24c].copy_from_slice(&[31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42]);
+        // These are the same three words the test host reports during readback.
+        for (at, value) in [(0x63c, 80u32), (0x64c, 128), (0x654, 144)] {
+            rom[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
         rom
     }
 
@@ -1113,6 +1269,9 @@ mod tests {
             (80, 128, 132),
             (80, 128, 252),
             (80, 64, 144),
+            // Both alternate destinations are otherwise valid and disjoint;
+            // readback must still match the exact staged source arguments.
+            (80, 160, 176),
         ] {
             let mut host = TestHost::new(Some(0));
             host.synthetic_arg_root = root;
@@ -1132,6 +1291,126 @@ mod tests {
             assert_eq!(host.data_control_writes, 1);
             assert_eq!(host.data_count, 16);
         }
+    }
+
+    #[test]
+    fn complete_staging_returns_counts_without_launch_and_cannot_repeat() {
+        let rom = artificial_board_regions();
+        let mut host = TestHost::new(Some(0));
+        let mut state =
+            prepare_owned_cold_gm200_devinit(&mut host, ArchFamily::Maxwell2, 0x120, &rom).unwrap();
+        let receipt = state.stage_all().unwrap();
+        assert_eq!(receipt.instructions.zero_tail_bytes, 252);
+        assert_eq!(receipt.application.submitted_bytes, 64);
+        assert_eq!(
+            (
+                receipt.board.tables_submitted_bytes,
+                receipt.board.scripts_submitted_bytes
+            ),
+            (8, 12)
+        );
+        let writes = state.prepared.host.writes;
+        assert_eq!(
+            state.stage_all(),
+            Err(Gm200PmuResetError {
+                status: NvStatus::STATE_IN_USE,
+                cleanup: PmuResetCleanup::NotAttempted
+            })
+        );
+        assert_eq!(state.prepared.host.writes, writes);
+        assert_eq!(state.prepared.host.launch_requests, 0);
+        assert_eq!(state.abort(), Ok(PmuResetCleanup::DisabledConfirmed));
+    }
+
+    #[test]
+    fn failed_staging_aborts_each_phase_and_cannot_resume() {
+        let rom = artificial_board_regions();
+        for (secure, capacity, script, expected) in [
+            (0, 256, 144, NvStatus::NOT_SUPPORTED),
+            (1, 32, 144, NvStatus::NOT_SUPPORTED),
+            (1, 256, 176, NvStatus::INVALID_ARGUMENT),
+        ] {
+            let mut host = TestHost::new(Some(0));
+            host.secure_cap = secure;
+            host.data_limit = capacity;
+            host.synthetic_script_dst = script;
+            let mut state =
+                prepare_owned_cold_gm200_devinit(&mut host, ArchFamily::Maxwell2, 0x120, &rom)
+                    .unwrap();
+            assert_eq!(
+                state.stage_all(),
+                Err(Gm200PmuResetError {
+                    status: expected,
+                    cleanup: PmuResetCleanup::DisabledConfirmed
+                })
+            );
+            assert_eq!(state.prepared.host.mc & PMU_ENABLE_MASK, 0);
+            let writes = state.prepared.host.writes;
+            assert_eq!(
+                state.submit_instruction_image(),
+                Err(NvStatus::STATE_IN_USE)
+            );
+            assert_eq!(state.submit_application_data(), Err(NvStatus::STATE_IN_USE));
+            assert_eq!(state.submit_board_regions(), Err(NvStatus::STATE_IN_USE));
+            assert_eq!(
+                state.stage_all(),
+                Err(Gm200PmuResetError {
+                    status: NvStatus::STATE_IN_USE,
+                    cleanup: PmuResetCleanup::NotAttempted
+                })
+            );
+            assert_eq!(state.prepared.host.writes, writes);
+            assert_eq!(state.prepared.host.launch_requests, 0);
+            assert!(state.prepared.host.data_control_writes <= 1);
+        }
+    }
+
+    #[test]
+    fn failed_staging_retains_owner_if_disable_unconfirmed() {
+        let rom = artificial_board_regions();
+        let mut host = TestHost::new(Some(0));
+        host.synthetic_script_dst = 176;
+        host.fail_cleanup = true;
+        let mut state =
+            prepare_owned_cold_gm200_devinit(&mut host, ArchFamily::Maxwell2, 0x120, &rom).unwrap();
+        assert_eq!(
+            state.stage_all(),
+            Err(Gm200PmuResetError {
+                status: NvStatus::INVALID_ARGUMENT,
+                cleanup: PmuResetCleanup::OwnershipMustBeRetained
+            })
+        );
+        assert_ne!(state.prepared.host.mc & PMU_ENABLE_MASK, 0);
+        let writes = state.prepared.host.writes;
+        assert_eq!(state.submit_board_regions(), Err(NvStatus::STATE_IN_USE));
+        assert_eq!(
+            state.stage_all(),
+            Err(Gm200PmuResetError {
+                status: NvStatus::STATE_IN_USE,
+                cleanup: PmuResetCleanup::NotAttempted
+            })
+        );
+        assert_eq!(state.prepared.host.writes, writes);
+        // Only explicit cleanup retry through the retained owner remains.
+        state.prepared.host.fail_cleanup = false;
+        assert_eq!(state.abort(), Ok(PmuResetCleanup::DisabledConfirmed));
+        assert_eq!(state.prepared.host.mc & PMU_ENABLE_MASK, 0);
+        assert_eq!(state.prepared.host.launch_requests, 0);
+    }
+
+    #[test]
+    fn board_argument_source_mismatch_refuses_before_reset() {
+        let mut rom = artificial_board_regions();
+        rom[0x654..0x658].copy_from_slice(&132u32.to_le_bytes());
+        let mut host = TestHost::new(Some(0));
+        assert!(matches!(
+            prepare_owned_cold_gm200_devinit(&mut host, ArchFamily::Maxwell2, 0x120, &rom),
+            Err(Gm200PmuResetError {
+                status: NvStatus::INVALID_ARGUMENT,
+                cleanup: PmuResetCleanup::NotAttempted
+            })
+        ));
+        assert_eq!(host.writes, 0);
     }
 
     #[test]
@@ -1160,24 +1439,14 @@ mod tests {
         let mut rom = artificial_board_regions();
         rom[0x508..0x50c].copy_from_slice(&256u32.to_le_bytes());
         let mut host = TestHost::new(Some(0));
-        let mut state =
-            prepare_owned_cold_gm200_devinit(&mut host, ArchFamily::Maxwell2, 0x120, &rom).unwrap();
-        state.submit_instruction_image().unwrap();
-        state.submit_application_data().unwrap();
-        state.submit_board_regions().unwrap();
-        {
-            let mut sealed = Gm200AuthenticDevinitLaunch {
-                session: &mut state,
-            };
-            assert_eq!(
-                sealed.launch_and_wait(),
-                Err(Gm200PmuResetError {
-                    status: NvStatus::INVALID_ARGUMENT,
-                    cleanup: PmuResetCleanup::NotAttempted,
-                })
-            );
-        }
-        assert_eq!(state.abort(), Ok(PmuResetCleanup::DisabledConfirmed));
+        assert!(matches!(
+            prepare_owned_cold_gm200_devinit(&mut host, ArchFamily::Maxwell2, 0x120, &rom),
+            Err(Gm200PmuResetError {
+                status: NvStatus::INVALID_ARGUMENT,
+                cleanup: PmuResetCleanup::NotAttempted,
+            })
+        ));
+        assert_eq!(host.writes, 0);
         assert_eq!(host.launch_requests, 0);
         assert_eq!(host.launch_steps, 0);
     }
@@ -1216,5 +1485,145 @@ mod tests {
         assert_eq!(host.completion_waits, 2000);
         assert_eq!(host.mailbox & DEVINIT_COMPLETION_BIT, 0);
         assert_eq!(host.mc & PMU_ENABLE_MASK, 0);
+    }
+
+    #[test]
+    fn sealed_completion_deadline_accounts_for_delayed_resumption() {
+        // A successful wait is not proof of on-time scheduling. Fixture
+        // models an observed status, not any real firmware execution.
+        for (elapsed, accepted, fail_cleanup) in [
+            (DEVINIT_WAIT_100NS - 1, true, false),
+            (DEVINIT_WAIT_100NS, true, false),
+            (DEVINIT_WAIT_100NS + 1, false, false),
+            (DEVINIT_WAIT_100NS + 1, false, true),
+        ] {
+            let rom = artificial_board_regions();
+            let mut host = TestHost::new(Some(0));
+            host.observed_completion_on_wait = Some(elapsed);
+            let mut state =
+                prepare_owned_cold_gm200_devinit(&mut host, ArchFamily::Maxwell2, 0x120, &rom)
+                    .unwrap();
+            state.stage_all().unwrap();
+            // Inject cleanup failure only after the source fixture has staged.
+            state.prepared.host.fail_cleanup = fail_cleanup;
+            {
+                let mut sealed = Gm200AuthenticDevinitLaunch {
+                    session: &mut state,
+                };
+                let result = sealed.launch_and_wait();
+                if accepted {
+                    assert_eq!(
+                        result,
+                        Ok(Gm200DevinitObservedCompletion {
+                            elapsed_100ns: elapsed
+                        })
+                    );
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(Gm200PmuResetError {
+                            status: NvStatus::TIMEOUT,
+                            cleanup: if fail_cleanup {
+                                PmuResetCleanup::OwnershipMustBeRetained
+                            } else {
+                                PmuResetCleanup::DisabledConfirmed
+                            },
+                        })
+                    );
+                }
+                assert_eq!(
+                    sealed.launch_and_wait(),
+                    Err(Gm200PmuResetError {
+                        status: NvStatus::STATE_IN_USE,
+                        cleanup: PmuResetCleanup::NotAttempted,
+                    })
+                );
+            }
+            assert_eq!(state.prepared.host.completion_waits, 1);
+            assert_ne!(state.prepared.host.mailbox & DEVINIT_COMPLETION_BIT, 0);
+            assert_eq!(
+                state.prepared.host.mc & PMU_ENABLE_MASK != 0,
+                accepted || fail_cleanup
+            );
+            if accepted || fail_cleanup {
+                state.prepared.host.fail_cleanup = false;
+                assert_eq!(state.abort(), Ok(PmuResetCleanup::DisabledConfirmed));
+            }
+            assert_eq!(host.mc & PMU_ENABLE_MASK, 0);
+        }
+    }
+
+    #[test]
+    fn sealed_completion_clock_and_wait_errors_abort() {
+        for (regress, clock_error, wait_error) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let rom = artificial_board_regions();
+            let mut host = TestHost::new(Some(0));
+            host.clock = 100;
+            host.completion_clock_regress = regress;
+            host.completion_clock_error = clock_error;
+            host.completion_wait_error = wait_error;
+            let mut state =
+                prepare_owned_cold_gm200_devinit(&mut host, ArchFamily::Maxwell2, 0x120, &rom)
+                    .unwrap();
+            state.stage_all().unwrap();
+            let mut sealed = Gm200AuthenticDevinitLaunch {
+                session: &mut state,
+            };
+            assert_eq!(
+                sealed.launch_and_wait(),
+                Err(Gm200PmuResetError {
+                    status: if regress {
+                        NvStatus::TIMEOUT
+                    } else {
+                        NvStatus::STATE_IN_USE
+                    },
+                    cleanup: PmuResetCleanup::DisabledConfirmed,
+                })
+            );
+            assert_eq!(host.completion_waits, 1);
+            assert_eq!(host.mc & PMU_ENABLE_MASK, 0);
+        }
+    }
+
+    #[test]
+    fn complete_staging_rejects_combined_capacity_before_first_payload_write() {
+        // The source application fits DMEM, but one of the projected
+        // regions extends beyond the available memory. The normal staged
+        // path previously discovered that only after instruction writes.
+        let mut rom = artificial_board_regions();
+        rom[0x654..0x658].copy_from_slice(&252u32.to_le_bytes());
+        let source =
+            super::super::gm200_devinit::inspect_gm200_projected_board_geometry(&rom).unwrap();
+        assert_eq!(source.required_dmem_end, 264);
+        for (code_limit, data_limit, data_ports, expected) in [
+            (512, 256, 1, NvStatus::INVALID_ARGUMENT),
+            (256, 512, 1, NvStatus::INVALID_ARGUMENT),
+            (512, 512, 0, NvStatus::NOT_SUPPORTED),
+        ] {
+            let mut host = TestHost::new(Some(0));
+            host.code_limit = code_limit;
+            host.data_limit = data_limit;
+            host.data_ports = data_ports;
+            let mut state =
+                prepare_owned_cold_gm200_devinit(&mut host, ArchFamily::Maxwell2, 0x120, &rom)
+                    .unwrap();
+            assert_eq!(
+                state.stage_all(),
+                Err(Gm200PmuResetError {
+                    status: expected,
+                    cleanup: PmuResetCleanup::DisabledConfirmed
+                })
+            );
+            assert_eq!(host.imem_control_count, 0);
+            assert_eq!(host.imem_words, 0);
+            assert_eq!(host.data_control_writes, 0);
+            assert_eq!(host.data_count, 0);
+            assert_eq!(host.metadata_reads, 0);
+            assert_eq!(host.mc & PMU_ENABLE_MASK, 0);
+        }
     }
 }

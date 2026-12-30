@@ -1526,6 +1526,129 @@ mod tests {
         foreign.free(&c).unwrap();
         assert!(heap.empty());
     }
+    // Exercise the existing opaque ownership APIs together. These are
+    // deliberately fictional address values, NOT a GM200 discovery result.
+    #[test]
+    fn gm200_wpr_host_mapping_and_local_reservation_are_distinct() {
+        use crate::dma::{self, Backend, BackendError, Backing, DeviceMapping, PinKind};
+        use crate::gpu::pre_gsp::gm200_acr_metadata::{
+            Gm200GraphicsGeometry, Gm200GrGeometry,
+        };
+        use crate::gpu::pre_gsp::gm200_wpr_geometry::inspect_gm200_wpr_layout;
+        const CPU: u64 = 0x180000;
+        const DEVICE: u64 = 0x200000;
+        const ALIGN: u64 = 0x40000;
+
+        #[derive(Default)]
+        struct Mock {
+            order: std::vec::Vec<&'static str>,
+        }
+        impl Backend for Mock {
+            fn allocate(&mut self, bytes: u64, alignment: u64) -> Result<Backing, BackendError> {
+                self.order.push("allocate-host");
+                Ok(Backing { token: 11, cpu_token: CPU, bytes, alignment, coherent: true })
+            }
+            fn map(&mut self, b: &Backing) -> Result<DeviceMapping, BackendError> {
+                self.order.push("map-host");
+                Ok(DeviceMapping { token: 22, address: DEVICE, bytes: b.bytes })
+            }
+            fn sync_for_device(&mut self, _: &Backing, _: &DeviceMapping, _: u64, _: u64) -> Result<(), BackendError> {
+                self.order.push("sync-host-device");
+                Ok(())
+            }
+            fn sync_for_cpu(&mut self, _: &Backing, _: &DeviceMapping, _: u64, _: u64) -> Result<(), BackendError> {
+                self.order.push("sync-host-cpu");
+                Ok(())
+            }
+            fn unmap(&mut self, _: &Backing, _: &DeviceMapping) -> Result<(), BackendError> {
+                self.order.push("unmap-host");
+                Ok(())
+            }
+            fn release(&mut self, _: &Backing) -> Result<(), BackendError> {
+                self.order.push("release-host");
+                Ok(())
+            }
+        }
+        let geometry = Gm200GraphicsGeometry {
+            fecs: Gm200GrGeometry {
+                boot_bytes: 256, instruction_bytes: 16271,
+                instruction_padded_bytes: 16384, data_bytes: 1968,
+                data_padded_bytes: 2048, aligned_image_bytes: 18688,
+            },
+            gpccs: Gm200GrGeometry {
+                boot_bytes: 256, instruction_bytes: 9768,
+                instruction_padded_bytes: 9984, data_bytes: 2056,
+                data_padded_bytes: 2304, aligned_image_bytes: 12544,
+            },
+        };
+        let required = u64::from(inspect_gm200_wpr_layout(geometry).unwrap().footprint.reserved_bytes);
+        assert_eq!(required, ALIGN);
+        let facts = Discovered {
+            bytes: 8 << 20, partitions: 2,
+            wpr: [Some(Range { start: 0x40000, end: 0x80000 }), None],
+        };
+        let mut local_slots = [const { Slot::empty() }; 2];
+        let mut local = Heap::new(facts, &mut local_slots).unwrap();
+        let destination = local.allocate(required, ALIGN).unwrap();
+        let target = local.range(&destination).unwrap();
+        assert_eq!(target, Range { start: 0x80000, end: 0xc0000 });
+
+        let mut host: dma::Manager<Mock, 1> = dma::Manager::new(
+            Mock::default(),
+            dma::Constraints {
+                dma_bits: 40, max_segment_bytes: required, segment_boundary_mask: u64::MAX,
+            },
+        ).unwrap();
+        let staging = host.allocate(required, ALIGN).unwrap();
+        let info = host.info(staging).unwrap();
+        let mapping = info.mapping.unwrap();
+        assert_eq!(info.backing.cpu_token, CPU);
+        assert_eq!(mapping.address, DEVICE);
+        for address in [CPU, DEVICE, target.start] {
+            assert_eq!(address % ALIGN, 0);
+            assert!(address + required <= facts.bytes());
+        }
+        assert_ne!(CPU, DEVICE);
+        assert_ne!(CPU, target.start);
+        assert_ne!(DEVICE, target.start);
+
+        // Even a local token from a different heap with the identical numeric
+        // range cannot provide authority over this destination.
+        let mut other_slots = [const { Slot::empty() }; 1];
+        let mut other = Heap::new(facts, &mut other_slots).unwrap();
+        let wrong = other.allocate(required, ALIGN).unwrap();
+        assert_eq!(other.range(&wrong), Ok(target));
+        assert_eq!(local.range(&wrong), Err(Error::Foreign));
+        other.free(&wrong).unwrap();
+
+        host.sync_for_device(staging, 0, required).unwrap();
+        let host_mapping = host.pin(staging, PinKind::GpuMapping).unwrap();
+        let work = host.pin(staging, PinKind::InFlight).unwrap();
+        let local_pin = local.pin(&destination).unwrap();
+        assert_eq!(host.free(staging), Err(dma::Error::Busy));
+        assert_eq!(local.free(&destination), Err(Error::Busy));
+        // A failed/missing device completion must not release either mapping.
+        // The independent CPU sync is not a GPU cache flush or proof of completion.
+        host.sync_for_cpu(staging, 0, required).unwrap();
+        assert_eq!(host.free(staging), Err(dma::Error::Busy));
+        assert_eq!(local.free(&destination), Err(Error::Busy));
+        assert_eq!(host.backend().order, ["allocate-host", "map-host", "sync-host-device", "sync-host-cpu"]);
+
+        // Test fixture explicitly represents a confirmed unwind, not a GPU
+        // completion receipt. Both pins remain until this point.
+        host.unpin(work).unwrap();
+        assert_eq!(host.free(staging), Err(dma::Error::Busy));
+        host.unpin(host_mapping).unwrap();
+        assert!(local.unpin(local_pin).is_ok());
+        local.free(&destination).unwrap();
+        host.free(staging).unwrap();
+        assert!(local.empty());
+        assert_eq!(host.backend().order, [
+            "allocate-host", "map-host", "sync-host-device", "sync-host-cpu",
+            "unmap-host", "release-host",
+        ]);
+    }
+
     #[test]
     fn all_selector_failures_retain_restoration_and_active_vpr_is_refused() {
         let mut baseline = io();
